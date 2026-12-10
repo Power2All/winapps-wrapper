@@ -1,0 +1,17 @@
+diff --git a/client/src/main.c b/client/src/main.c
+index 472dc9ab..f6908192 100644
+--- a/client/src/main.c
++++ b/client/src/main.c
+@@ -237,8 +237,10 @@ static bool fpsTimerFn(void * unused)
+ }
+ 
+ // How long an app may be without a window (replacing it) before its
+-// win:cropToWindow window closes.
+-#define CROP_GONE_US (1500 * 1000ULL)
++// win:cropToWindow window closes. Short: until then the window shows the
++// app's empty monitor (black), and splash screens handing over are covered
++// separately (core.c's CROP_STARTUP_US).
++#define CROP_GONE_US (300 * 1000ULL)
+ 
+ static bool tickTimerFn(void * unused)
+ {

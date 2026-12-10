@@ -1,0 +1,496 @@
+diff --git a/client/include/interface/transport.h b/client/include/interface/transport.h
+index 1b12e5ad..6fb53329 100644
+--- a/client/include/interface/transport.h
++++ b/client/include/interface/transport.h
+@@ -453,7 +453,8 @@ typedef struct LG_TransportControl
+   union
+   {
+     struct { int32_t x, y; } cursorPos;
+-    struct { uint32_t width, height; } windowSize;
++    /* scale: WINDOW_RESIZE only, the window's screen scale in percent */
++    struct { uint32_t width, height, scale; } windowSize;
+     struct { uint32_t state; } windowState;
+     struct
+     {
+diff --git a/client/src/core.c b/client/src/core.c
+index 117f1ad5..547596af 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -455,18 +455,22 @@ static void cropRequestFrameSize(void)
+ {
+   const int w = round(g_state.windowW * g_state.windowScale);
+   const int h = round(g_state.windowH * g_state.windowScale);
++  // The guest monitor's DPI follows the screen this window is on.
++  const int scale = round(g_state.windowScale * 100);
+   if (w <= 0 || h <= 0 || !g_state.transport.handle ||
+-      (w == g_state.crop.reqW && h == g_state.crop.reqH) ||
+-      (atomic_load(&g_state.crop.valid) &&
+-       w == g_state.crop.w && h == g_state.crop.h))
++      (scale == g_state.crop.reqScale &&
++       ((w == g_state.crop.reqW && h == g_state.crop.reqH) ||
++        (atomic_load(&g_state.crop.valid) &&
++         w == g_state.crop.w && h == g_state.crop.h))))
+     return;
+ 
+-  g_state.crop.reqW = w;
+-  g_state.crop.reqH = h;
++  g_state.crop.reqW     = w;
++  g_state.crop.reqH     = h;
++  g_state.crop.reqScale = scale;
+   const LG_TransportControl control =
+   {
+     .type       = LG_TRANSPORT_CONTROL_WINDOW_RESIZE,
+-    .windowSize = { .width = w, .height = h },
++    .windowSize = { .width = w, .height = h, .scale = scale },
+   };
+   LG_TransportControlToken token;
+   const LG_TransportStatus status = g_state.transport.ops->sendControl(
+@@ -495,8 +499,11 @@ void core_handleGuestWindowRect(int x, int y, int w, int h)
+   atomic_store(&g_state.crop.valid, true);
+ 
+   // The app took a size nobody asked for (it resized itself, or kept to its
+-  // minimum): this window follows it.
+-  if (!sized && (w != g_state.crop.reqW || h != g_state.crop.reqH))
++  // minimum): this window follows it. Maximized, the window manager sets this
++  // window's size and the app gets it, after Windows maximized it to its
++  // monitor (the helper resizes a maximized app too).
++  if (!atomic_load(&g_state.crop.maximized) && !sized &&
++      (w != g_state.crop.reqW || h != g_state.crop.reqH))
+   {
+     g_state.crop.reqW = w;
+     g_state.crop.reqH = h;
+@@ -874,6 +881,8 @@ void core_handleMouseAbsolute(void)
+ 
+ void core_sendWindowState(uint32_t state)
+ {
++  if (state == LG_WINDOW_MAXIMIZE || state == LG_WINDOW_RESTORE)
++    atomic_store(&g_state.crop.maximized, state == LG_WINDOW_MAXIMIZE);
+   if (!g_state.transport.handle)
+     return;
+ 
+@@ -902,6 +911,7 @@ void core_handleGuestMoveSize(uint32_t kind)
+ 
+     case LG_WINDOW_MAXIMIZE:
+     case LG_WINDOW_RESTORE:
++      atomic_store(&g_state.crop.maximized, kind == LG_WINDOW_MAXIMIZE);
+       if (g_state.ds->setMaximized)
+         g_state.ds->setMaximized(kind == LG_WINDOW_MAXIMIZE);
+       return;
+diff --git a/client/src/main.h b/client/src/main.h
+index b20e4768..5de59e2a 100644
+--- a/client/src/main.h
++++ b/client/src/main.h
+@@ -153,7 +153,10 @@ struct AppState
+   {
+     _Atomic(bool) valid;
+     int x, y, w, h;
+-    int reqW, reqH;
++    int reqW, reqH, reqScale;
++    /* maximized (either side asked): the app fills this window, never the
++     * other way round */
++    _Atomic(bool) maximized;
+   }
+   crop;
+   bool                 posInfoValid;
+diff --git a/client/transports/LGMP/lgmp.c b/client/transports/LGMP/lgmp.c
+index c6ed5339..77d75584 100644
+--- a/client/transports/LGMP/lgmp.c
++++ b/client/transports/LGMP/lgmp.c
+@@ -61,6 +61,7 @@ typedef struct KVMFRWindowResize
+   KVMFRMessage msg;
+   uint32_t     w;
+   uint32_t     h;
++  uint32_t     scale;  // this screen's scale in percent, 0: unknown
+ }
+ KVMFRWindowResize;
+ 
+@@ -2576,6 +2577,7 @@ static LG_TransportStatus lgmp_sendControl(LG_Transport * this,
+         .msg.type = KVMFR_MESSAGE_WINDOWRESIZE,
+         .w        = control->windowSize.width,
+         .h        = control->windowSize.height,
++        .scale    = control->windowSize.scale,
+       };
+       memcpy(buffer, &message, sizeof(message));
+       size = sizeof(message);
+diff --git a/idd/LGCommon/PipeMsg.h b/idd/LGCommon/PipeMsg.h
+index 41112bc3..e803693c 100644
+--- a/idd/LGCommon/PipeMsg.h
++++ b/idd/LGCommon/PipeMsg.h
+@@ -154,7 +154,8 @@ struct LGPipeMsg
+     // Also WINDOW_RECT, helper to IDD: the visible frame of the app on monitor
+     // slot, relative to the monitor (0x0: none), for clients that crop to it;
+     // and WINDOW_RESIZE, IDD to helper: the client asks for that frame size
+-    // (width, height; x and y unused).
++    // (width, height), x is its screen's scale in percent (0: unknown) for
++    // the monitor's DPI, y unused.
+     struct
+     {
+       uint32_t slot;
+diff --git a/idd/LGIdd/display/CDeviceContext.cpp b/idd/LGIdd/display/CDeviceContext.cpp
+index 91987fd1..d6011565 100644
+--- a/idd/LGIdd/display/CDeviceContext.cpp
++++ b/idd/LGIdd/display/CDeviceContext.cpp
+@@ -83,10 +83,10 @@ InteractionResult CDeviceContext::CSlotActions::OnSetWindowState(
+ }
+ 
+ InteractionResult CDeviceContext::CSlotActions::OnSetWindowFrameSize(
+-  const SourceKey& source, uint32_t width, uint32_t height)
++  const SourceKey& source, uint32_t width, uint32_t height, uint32_t scale)
+ {
+   UNREFERENCED_PARAMETER(source);
+-  g_pipe.SetWindowFrameSize(m_slot, width, height);
++  g_pipe.SetWindowFrameSize(m_slot, width, height, scale);
+   return InteractionResult::ACCEPTED;
+ }
+ 
+diff --git a/idd/LGIdd/display/CDeviceContext.h b/idd/LGIdd/display/CDeviceContext.h
+index e382bbe0..b0a32577 100644
+--- a/idd/LGIdd/display/CDeviceContext.h
++++ b/idd/LGIdd/display/CDeviceContext.h
+@@ -72,7 +72,7 @@ private:
+     InteractionResult OnSetWindowState(const SourceKey& source,
+       uint32_t state) override;
+     InteractionResult OnSetWindowFrameSize(const SourceKey& source,
+-      uint32_t width, uint32_t height) override;
++      uint32_t width, uint32_t height, uint32_t scale) override;
+     bool OnRecoveryAction(const RecoveryAction&) override { return false; }
+   };
+ 
+diff --git a/idd/LGIdd/ipc/CPipeServer.cpp b/idd/LGIdd/ipc/CPipeServer.cpp
+index b9975249..83e00826 100644
+--- a/idd/LGIdd/ipc/CPipeServer.cpp
++++ b/idd/LGIdd/ipc/CPipeServer.cpp
+@@ -756,12 +756,13 @@ void CPipeServer::SetWindowState(uint32_t slot, uint32_t state)
+ }
+ 
+ void CPipeServer::SetWindowFrameSize(uint32_t slot,
+-  uint32_t width, uint32_t height)
++  uint32_t width, uint32_t height, uint32_t scale)
+ {
+   LGPipeMsg msg = {};
+   msg.size                 = sizeof(msg);
+   msg.type                 = LGPipeMsg::WINDOW_RESIZE;
+   msg.displayLayout.slot   = slot;
++  msg.displayLayout.x      = static_cast<int32_t>(scale);
+   msg.displayLayout.width  = static_cast<int32_t>(width);
+   msg.displayLayout.height = static_cast<int32_t>(height);
+   WriteMsg(msg);
+diff --git a/idd/LGIdd/ipc/CPipeServer.h b/idd/LGIdd/ipc/CPipeServer.h
+index 6108761b..34300d0c 100644
+--- a/idd/LGIdd/ipc/CPipeServer.h
++++ b/idd/LGIdd/ipc/CPipeServer.h
+@@ -148,7 +148,8 @@ class CPipeServer : private IPipeEndpointHandler,
+ 
+     bool SetCursorPos(uint32_t slot, int32_t x, int32_t y);
+     void SetWindowState(uint32_t slot, uint32_t state);
+-    void SetWindowFrameSize(uint32_t slot, uint32_t width, uint32_t height);
++    void SetWindowFrameSize(uint32_t slot, uint32_t width, uint32_t height,
++      uint32_t scale);
+     void SetDisplayMode(uint32_t slot,
+       uint32_t width, uint32_t height, uint32_t refresh100uHz);
+     // Maps absolute pointer coordinates (0..32767) relative to a monitor
+diff --git a/idd/LGIdd/transport/CTransportManager.cpp b/idd/LGIdd/transport/CTransportManager.cpp
+index 4a3b2e3f..5333d57c 100644
+--- a/idd/LGIdd/transport/CTransportManager.cpp
++++ b/idd/LGIdd/transport/CTransportManager.cpp
+@@ -107,11 +107,11 @@ public:
+   }
+ 
+   InteractionResult OnSetWindowFrameSize(const SourceKey& source,
+-    uint32_t width, uint32_t height) override
++    uint32_t width, uint32_t height, uint32_t scale) override
+   {
+     if (!m_interactions)
+       return InteractionResult::UNAVAILABLE;
+-    return m_actions.OnSetWindowFrameSize(Stamp(source), width, height);
++    return m_actions.OnSetWindowFrameSize(Stamp(source), width, height, scale);
+   }
+ 
+   RecoveryAdmission OnRecoveryRequest(const SourceKey& source,
+diff --git a/idd/LGIdd/transport/ITransport.h b/idd/LGIdd/transport/ITransport.h
+index 993a4681..d3b38448 100644
+--- a/idd/LGIdd/transport/ITransport.h
++++ b/idd/LGIdd/transport/ITransport.h
+@@ -108,9 +108,9 @@ public:
+   }
+   // A cropping client asks for the app's visible frame size.
+   virtual InteractionResult OnSetWindowFrameSize(
+-    const SourceKey& source, uint32_t width, uint32_t height)
++    const SourceKey& source, uint32_t width, uint32_t height, uint32_t scale)
+   {
+-    (void)source; (void)width; (void)height;
++    (void)source; (void)width; (void)height; (void)scale;
+     return InteractionResult::UNAVAILABLE;
+   }
+   virtual RecoveryAdmission OnRecoveryRequest(const SourceKey& source,
+@@ -136,9 +136,9 @@ public:
+     return InteractionResult::UNAVAILABLE;
+   }
+   virtual InteractionResult OnSetWindowFrameSize(
+-    const SourceKey& source, uint32_t width, uint32_t height)
++    const SourceKey& source, uint32_t width, uint32_t height, uint32_t scale)
+   {
+-    (void)source; (void)width; (void)height;
++    (void)source; (void)width; (void)height; (void)scale;
+     return InteractionResult::UNAVAILABLE;
+   }
+   virtual bool OnRecoveryAction(const RecoveryAction& action) = 0;
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+index 39ab181e..8cd083fc 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
++++ b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+@@ -39,6 +39,7 @@ typedef struct KVMFRWindowResize
+   KVMFRMessage msg;
+   uint32_t     w;
+   uint32_t     h;
++  uint32_t     scale;  // the client screen's scale in percent, 0: unknown
+ }
+ KVMFRWindowResize;
+ typedef struct KVMFRWindowState
+@@ -239,7 +240,8 @@ ITransport::ProcessResult CLGMPTransport::Process(ITransportEvents& events)
+           source.client = sourceClientID;
+           const KVMFRWindowResize * resize =
+             reinterpret_cast<const KVMFRWindowResize *>(msg);
+-          events.OnSetWindowFrameSize(source, resize->w, resize->h);
++          events.OnSetWindowFrameSize(source, resize->w, resize->h,
++            resize->scale);
+         }
+         else
+           DEBUG_WARN("Ignoring invalid KVMFR window resize");
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index 63c7f8d3..6437fc0c 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -33,6 +33,7 @@
+ #include <tchar.h>
+ #include <string>
+ #include <vector>
++#include <algorithm>
+ 
+ namespace
+ {
+@@ -519,6 +520,74 @@ namespace
+     return false;
+   }
+ 
++  // Sets a display's scale ("Change the size of text, apps and other items")
++  // to the step nearest percent. ponytail: the undocumented DisplayConfig DPI
++  // calls Settings uses (types -3/-4, an index into Windows' steps relative
++  // to the display's recommended one); there is no public per-monitor API.
++  bool SetDisplayScale(const std::wstring& device, uint32_t percent)
++  {
++    static const uint32_t steps[] =
++      { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
++    struct DpiGet
++    {
++      DISPLAYCONFIG_DEVICE_INFO_HEADER header;
++      int32_t min, cur, max;
++    };
++    struct DpiSet
++    {
++      DISPLAYCONFIG_DEVICE_INFO_HEADER header;
++      int32_t scale;
++    };
++
++    int32_t want = 0;
++    for (int32_t i = 1; i < (int32_t)ARRAYSIZE(steps); ++i)
++      if (abs((int)steps[i] - (int)percent) <
++          abs((int)steps[want] - (int)percent))
++        want = i;
++
++    UINT32 pathCount = 0;
++    UINT32 modeCount = 0;
++    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,
++          &pathCount, &modeCount) != ERROR_SUCCESS)
++      return false;
++    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
++    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
++          &modeCount, modes.data(), NULL) != ERROR_SUCCESS)
++      return false;
++
++    for (UINT32 i = 0; i < pathCount; ++i)
++    {
++      DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {};
++      name.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++      name.header.size      = sizeof(name);
++      name.header.adapterId = paths[i].sourceInfo.adapterId;
++      name.header.id        = paths[i].sourceInfo.id;
++      if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
++          _wcsicmp(name.viewGdiDeviceName, device.c_str()) != 0)
++        continue;
++
++      DpiGet get = {};
++      get.header           = name.header;
++      get.header.type      = (DISPLAYCONFIG_DEVICE_INFO_TYPE)-3;
++      get.header.size      = sizeof(get);
++      if (DisplayConfigGetDeviceInfo(&get.header) != ERROR_SUCCESS)
++        return false;
++
++      // min is minus the recommended step's index.
++      const int32_t rel = std::clamp(want + get.min, get.min, get.max);
++      if (rel == get.cur)
++        return true;
++      DpiSet set = {};
++      set.header       = name.header;
++      set.header.type  = (DISPLAYCONFIG_DEVICE_INFO_TYPE)-4;
++      set.header.size  = sizeof(set);
++      set.scale        = rel;
++      return DisplayConfigSetDeviceInfo(&set.header) == ERROR_SUCCESS;
++    }
++    return false;
++  }
++
+   bool SameLayout(const std::vector<LGLayoutMonitor>& a, const RECT& aDesktop,
+     const std::vector<LGLayoutMonitor>& b, const RECT& bDesktop)
+   {
+@@ -1466,26 +1535,35 @@ void CPipeClient::PollAppWindows()
+     }
+     if (!hwnd)
+       continue;
++    ReportWindowStateLocked(slot);
+     ReportWindowRectLocked(slot);  // catches anything the hook missed
++  }
++}
+ 
+-    const uint32_t state =
+-      IsIconic(hwnd) ? LGPipeMsg::WINDOW_MINIMIZE :
+-      IsZoomed(hwnd) ? LGPipeMsg::WINDOW_MAXIMIZE :
+-                       LGPipeMsg::WINDOW_RESTORE;
+-    if (state == m_appWindowState[slot])
+-      continue;
++// The app's own min/max/restore, for its Linux window to follow. Before the
++// rect it changes, so the client knows a maximized size isn't one to adopt.
++void CPipeClient::ReportWindowStateLocked(uint32_t slot)
++{
++  const HWND hwnd = m_appWindow[slot];
++  if (!hwnd || !IsWindow(hwnd))
++    return;
++  const uint32_t state =
++    IsIconic(hwnd) ? LGPipeMsg::WINDOW_MINIMIZE :
++    IsZoomed(hwnd) ? LGPipeMsg::WINDOW_MAXIMIZE :
++                     LGPipeMsg::WINDOW_RESTORE;
++  if (state == m_appWindowState[slot])
++    return;
+ 
+-    SendWindowEvent(slot, state);
+-    DEBUG_TRACE("App window on monitor %u: state 0x%x", slot, state);
+-    if (state == LGPipeMsg::WINDOW_MINIMIZE)
+-    {
+-      // The Linux window is what gets minimized: Windows shows the app again
+-      // (maximized if it was), ready for when that window comes back.
+-      ShowWindowAsync(hwnd, SW_RESTORE);
+-      continue;  // the state it returns to is the one already recorded
+-    }
+-    m_appWindowState[slot] = state;
++  SendWindowEvent(slot, state);
++  DEBUG_TRACE("App window on monitor %u: state 0x%x", slot, state);
++  if (state == LGPipeMsg::WINDOW_MINIMIZE)
++  {
++    // The Linux window is what gets minimized: Windows shows the app again
++    // (maximized if it was), ready for when that window comes back.
++    ShowWindowAsync(hwnd, SW_RESTORE);
++    return;  // the state it returns to is the one already recorded
+   }
++  m_appWindowState[slot] = state;
+ }
+ 
+ // Follow a new app window on a monitor: hook its process's location changes
+@@ -1515,7 +1593,10 @@ void CPipeClient::OnAppWindowLocation(HWND hwnd)
+   CSRWExclusiveLock lock(m_appWindowLock);
+   for (uint32_t slot = 1; slot < LGPipeMsg::MAX_SLOTS; ++slot)
+     if (m_appWindow[slot] == hwnd)
++    {
++      ReportWindowStateLocked(slot);
+       ReportWindowRectLocked(slot);
++    }
+ }
+ 
+ // The app's visible frame (without the invisible resize borders and shadow)
+@@ -1570,12 +1651,8 @@ void CPipeClient::HandleWindowResize(const LGPipeMsg& msg)
+       msg.displayLayout.width <= 0 || msg.displayLayout.height <= 0)
+     return;
+ 
+-  CSRWExclusiveLock lock(m_appWindowLock);
+-  const HWND hwnd = m_appWindow[slot];
+-  if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd))
+-    return;
+-
+   RECT monitor = {};
++  std::wstring device;
+   bool known = false;
+   {
+     CSRWSharedLock layoutLock(m_layoutLock);
+@@ -1583,24 +1660,47 @@ void CPipeClient::HandleWindowResize(const LGPipeMsg& msg)
+       if (m.slot == slot)
+       {
+         monitor = m.rect;
++        device  = m.device;
+         known   = true;
+       }
+   }
++
++  // Right size per screen: the monitor's scale is that of the Linux screen
++  // the app's window is on. Windows rescales the app itself (its suggested
++  // rect is this one's size too: same logical size, new scale).
++  const uint32_t scale = static_cast<uint32_t>(msg.displayLayout.x);
++  if (known && scale && scale != m_monitorScale[slot])
++  {
++    if (SetDisplayScale(device, scale))
++      m_monitorScale[slot] = scale;
++    else
++      DEBUG_WARN("Failed to set monitor %u to %u%% scale", slot, scale);
++  }
++
++  CSRWExclusiveLock lock(m_appWindowLock);
++  const HWND hwnd = m_appWindow[slot];
++  if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd))
++    return;
++
+   RECT window, frame;
+   if (!known || !GetWindowRect(hwnd, &window) ||
+       FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+         &frame, sizeof(frame))))
+     return;
+ 
+-  // The invisible borders around the visible frame.
+-  const LONG left   = frame.left   - window.left;
+-  const LONG top    = frame.top    - window.top;
+-  const LONG right  = window.right  - frame.right;
+-  const LONG bottom = window.bottom - frame.bottom;
++  // The window grows by what the visible frame (without the invisible resize
++  // borders) lacks. A maximized app stays maximized where Windows put it, but
++  // takes the size of its maximized Linux window (the Linux screen's, not
++  // this monitor's); any other has its frame's top left on the monitor's.
++  const LONG width  = window.right  - window.left +
++    msg.displayLayout.width  - (frame.right  - frame.left);
++  const LONG height = window.bottom - window.top  +
++    msg.displayLayout.height - (frame.bottom - frame.top);
++  const bool zoomed = IsZoomed(hwnd);
+   SetWindowPos(hwnd, nullptr,
+-    monitor.left - left, monitor.top - top,
+-    msg.displayLayout.width  + left + right,
+-    msg.displayLayout.height + top  + bottom,
++    zoomed ? window.left : monitor.left - (frame.left - window.left),
++    zoomed ? window.top  : monitor.top  - (frame.top  - window.top ),
++    width, height,
+     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+ }
+ 
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index 8a14c29b..92dac1df 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -107,9 +107,12 @@ private:
+   // Its visible frame as last reported (relative to the monitor), and a
+   // location hook on its process so changes are reported at once.
+   RECT          m_appWindowRect[LGPipeMsg::MAX_SLOTS] = {};
++  // the scale (percent) last set on each app monitor, 0: not yet
++  uint32_t      m_monitorScale[LGPipeMsg::MAX_SLOTS] = {};
+   HWINEVENTHOOK m_appWindowHook[LGPipeMsg::MAX_SLOTS] = {};
+   HWND FindAppWindow(uint32_t slot);
+   void SendWindowEvent(uint32_t slot, uint32_t kind);
++  void ReportWindowStateLocked(uint32_t slot);
+   void ReportWindowRectLocked(uint32_t slot);
+   void TrackAppWindowLocked(uint32_t slot, HWND hwnd);
+   void HandleWindowResize(const LGPipeMsg& msg);

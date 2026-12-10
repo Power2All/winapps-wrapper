@@ -1,0 +1,104 @@
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index d00f9e44..25923d52 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -775,6 +775,7 @@ void CPipeClient::StopDisplayModeThread()
+     m_displayMode      [slot] = {};
+     m_displayModeSerial[slot] = 0;
+     m_hasDisplayMode   [slot] = false;
++    m_displayModeHeld  [slot] = false;
+   }
+ }
+ 
+@@ -1318,9 +1319,70 @@ bool CPipeClient::EnsureOnlyDisplay()
+     result = EnsureOnlyDisplayLocked();
+   }
+   PublishLayout();
++  ReapplyDisplayModes();
+   return result;
+ }
+ 
++// ChangeDisplaySettings(NULL), e.g. a fullscreen app exiting, returns a
++// monitor to its registry mode. The LG-only topology is never saved to the
++// display database, so that is Windows' default mode (1280x1024), not the one
++// the client asked for: ask for the client's mode again.
++// ponytail: a fullscreen app that picks exactly the registry mode is switched
++// back within DISPLAY_CHECK_INTERVAL; track CDS_FULLSCREEN owners if that bites.
++void CPipeClient::ReapplyDisplayModes()
++{
++  std::vector<LGLayoutMonitor> monitors;
++  RECT desktop;
++  if (!QueryLGLayout(monitors, desktop))
++    return;
++
++  bool wake = false;
++  {
++    CSRWExclusiveLock lock(m_displayModeLock);
++    for (const LGLayoutMonitor& monitor : monitors)
++    {
++      const uint32_t slot = monitor.slot;
++      if (slot >= LGPipeMsg::MAX_SLOTS || m_hasDisplayMode[slot] ||
++          !m_displayMode[slot].size)
++        continue;
++
++      DEVMODE current = {}, registry = {};
++      current.dmSize = registry.dmSize = sizeof(DEVMODE);
++      if (!EnumDisplaySettings(monitor.device.c_str(),
++            ENUM_CURRENT_SETTINGS, &current) ||
++          !EnumDisplaySettings(monitor.device.c_str(),
++            ENUM_REGISTRY_SETTINGS, &registry))
++        continue;
++
++      const LGPipeMsg& msg = m_displayMode[slot];
++      if (current.dmPelsWidth  == msg.displayMode.width &&
++          current.dmPelsHeight == msg.displayMode.height)
++      {
++        m_displayModeHeld[slot] = true;
++        continue;
++      }
++
++      // Only once per time the mode held, so a mode Windows never keeps is
++      // not retried forever.
++      if (!m_displayModeHeld[slot] ||
++          current.dmPelsWidth  != registry.dmPelsWidth ||
++          current.dmPelsHeight != registry.dmPelsHeight)
++        continue;
++
++      DEBUG_INFO("Monitor %u returned to its registry mode %lux%lu, "
++        "reapplying %ux%u", slot, current.dmPelsWidth, current.dmPelsHeight,
++        msg.displayMode.width, msg.displayMode.height);
++      m_displayModeHeld[slot] = false;
++      ++m_displayModeSerial[slot];
++      m_hasDisplayMode[slot] = true;
++      wake = true;
++    }
++  }
++
++  if (wake)
++    SetEvent(m_displayModeWake);
++}
++
+ void CPipeClient::PublishLayout(bool force)
+ {
+   std::vector<LGLayoutMonitor> monitors;
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index 9405a875..45bac646 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -63,6 +63,8 @@ private:
+   LGPipeMsg m_displayMode      [LGPipeMsg::MAX_SLOTS] = {};
+   uint64_t  m_displayModeSerial[LGPipeMsg::MAX_SLOTS] = {};
+   bool      m_hasDisplayMode   [LGPipeMsg::MAX_SLOTS] = {};
++  // The latest mode was seen active (see ReapplyDisplayModes).
++  bool      m_displayModeHeld  [LGPipeMsg::MAX_SLOTS] = {};
+ 
+   // Last layout published to the IDD and the registry (MonitorLayout).
+   CSRWLock                     m_layoutPublishLock;
+@@ -86,6 +88,7 @@ private:
+   bool StartDisplayModeThread();
+   void StopDisplayModeThread();
+   bool ApplyDisplayMode(const LGPipeMsg& msg, LONG& result);
++  void ReapplyDisplayModes();
+ 
+   bool EnsureOnlyDisplayLocked(uint32_t * error = nullptr,
+     bool logResult = true);

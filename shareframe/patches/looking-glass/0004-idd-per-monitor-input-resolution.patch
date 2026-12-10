@@ -1,0 +1,1623 @@
+diff --git a/idd/LGCommon/PipeMsg.h b/idd/LGCommon/PipeMsg.h
+index 3bb4968d..f1cfefb7 100644
+--- a/idd/LGCommon/PipeMsg.h
++++ b/idd/LGCommon/PipeMsg.h
+@@ -44,22 +44,28 @@ struct LGPipeMsg
+     CLIPBOARD_READY,
+     CLIPBOARD_KICK,
+     CLIPBOARD_RESET,
+-    HELLO
++    HELLO,
++    DISPLAY_LAYOUT
+   }
+   type;
+ 
+   enum : uint32_t
+   {
+     RECOVERY_ACTIVE  = 0x1U,
+-    PROTOCOL_VERSION = 3U
++    PROTOCOL_VERSION = 4U,
++    // Virtual monitors (slots) of the IDD; slot N is IDD connector N.
++    MAX_SLOTS        = 4U,
++    // DISPLAY_LAYOUT slot value carrying the virtual desktop rectangle.
++    LAYOUT_DESKTOP   = 0xFFFFFFFFU
+   };
+ 
+   union
+   {
+     struct
+     {
+-      int32_t x;
+-      int32_t y;
++      int32_t  x;
++      int32_t  y;
++      uint32_t slot; // x/y are relative to this monitor's origin
+     }
+     curorPos;
+ 
+@@ -68,6 +74,7 @@ struct LGPipeMsg
+       uint32_t width;
+       uint32_t height;
+       uint32_t refresh100uHz;
++      uint32_t slot;
+     }
+     displayMode;
+ 
+@@ -127,6 +134,18 @@ struct LGPipeMsg
+       uint64_t authorityId[2];
+     }
+     hello;
++
++    // Helper to IDD: LAYOUT_DESKTOP first (resets every slot), then one
++    // message per active LG monitor, all in desktop pixels.
++    struct
++    {
++      uint32_t slot;
++      int32_t  x;
++      int32_t  y;
++      int32_t  width;
++      int32_t  height;
++    }
++    displayLayout;
+   };
+ };
+ #pragma pack(pop)
+diff --git a/idd/LGIdd/Device.cpp b/idd/LGIdd/Device.cpp
+index 4724e8da..d158b7c9 100644
+--- a/idd/LGIdd/Device.cpp
++++ b/idd/LGIdd/Device.cpp
+@@ -385,8 +385,10 @@ NTSTATUS LGIddParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* in
+     return STATUS_INVALID_PARAMETER;
+ 
+   auto * wrapper = WdfObjectGet_CDeviceContextWrapper(l_wdfDevice);
+-  return wrapper->context->GetDisplayConfiguration().ParseMonitorDescription(
+-    inArgs, outArgs);
++  const UINT slot = wrapper->context->GetSlotFromEdid(
++    inArgs->MonitorDescription.pData, inArgs->MonitorDescription.DataSize);
++  return wrapper->context->GetDisplayConfiguration(slot).
++    ParseMonitorDescription(inArgs, outArgs);
+ }
+ 
+ NTSTATUS LGIddMonitorGetDefaultModes(IDDCX_MONITOR monitor, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES * inArgs,
+@@ -394,8 +396,8 @@ NTSTATUS LGIddMonitorGetDefaultModes(IDDCX_MONITOR monitor, const IDARG_IN_GETDE
+ {
+   auto * wrapper = WdfObjectGet_CMonitorContextWrapper(monitor);
+   auto * context = wrapper->context->GetDeviceContext();
+-  return context->GetDisplayConfiguration().MonitorGetDefaultModes(
+-    inArgs, outArgs);
++  return context->GetDisplayConfiguration(wrapper->context->GetSlot()).
++    MonitorGetDefaultModes(inArgs, outArgs);
+ }
+ 
+ NTSTATUS LGIddMonitorQueryTargetModes(IDDCX_MONITOR monitor, const IDARG_IN_QUERYTARGETMODES * inArgs,
+@@ -403,8 +405,8 @@ NTSTATUS LGIddMonitorQueryTargetModes(IDDCX_MONITOR monitor, const IDARG_IN_QUER
+ {
+   auto * wrapper = WdfObjectGet_CMonitorContextWrapper(monitor);
+   auto * context = wrapper->context->GetDeviceContext();
+-  return context->GetDisplayConfiguration().MonitorQueryTargetModes(
+-    inArgs, outArgs);
++  return context->GetDisplayConfiguration(wrapper->context->GetSlot()).
++    MonitorQueryTargetModes(inArgs, outArgs);
+ }
+ 
+ 
+@@ -416,8 +418,10 @@ NTSTATUS LGIddParseMonitorDescription2(const IDARG_IN_PARSEMONITORDESCRIPTION2*
+     return STATUS_INVALID_PARAMETER;
+ 
+   auto * wrapper = WdfObjectGet_CDeviceContextWrapper(l_wdfDevice);
+-  return wrapper->context->GetDisplayConfiguration().ParseMonitorDescription2(
+-    inArgs, outArgs);
++  const UINT slot = wrapper->context->GetSlotFromEdid(
++    inArgs->MonitorDescription.pData, inArgs->MonitorDescription.DataSize);
++  return wrapper->context->GetDisplayConfiguration(slot).
++    ParseMonitorDescription2(inArgs, outArgs);
+ }
+ 
+ NTSTATUS LGIddAdapterQueryTargetInfo(IDDCX_ADAPTER adapter,
+@@ -530,8 +534,8 @@ NTSTATUS LGIddMonitorQueryTargetModes2(IDDCX_MONITOR monitor, const IDARG_IN_QUE
+ {
+   auto * wrapper = WdfObjectGet_CMonitorContextWrapper(monitor);
+   auto * context = wrapper->context->GetDeviceContext();
+-  return context->GetDisplayConfiguration().MonitorQueryTargetModes2(
+-    inArgs, outArgs);
++  return context->GetDisplayConfiguration(wrapper->context->GetSlot()).
++    MonitorQueryTargetModes2(inArgs, outArgs);
+ }
+ #endif
+ 
+diff --git a/idd/LGIdd/config/CSettings.cpp b/idd/LGIdd/config/CSettings.cpp
+index b66b8f84..41719e36 100644
+--- a/idd/LGIdd/config/CSettings.cpp
++++ b/idd/LGIdd/config/CSettings.cpp
+@@ -31,18 +31,24 @@ CSettings::CSettings()
+ {
+ }
+ 
+-CSettings::DisplayModes CSettings::LoadModes()
++static std::wstring ExtraModeName(unsigned slot)
++{
++  const std::wstring name = L"ExtraMode";
++  return slot ? name + std::to_wstring(slot) : name;
++}
++
++CSettings::DisplayModes CSettings::LoadModes(unsigned slot)
+ {
+   const unsigned defaultRefresh100uHz = GetDefaultRefresh100uHz();
+   DisplayModes displayModes;
+ 
+   bool hasPreferred = false;
+   DisplayMode m;
+-  if (GetExtraMode(m))
++  if (GetExtraMode(m, slot))
+   {
+     const std::wstring refresh = LGFormatRefreshRate(m.refresh100uHz);
+-    DEBUG_INFO("ExtraMode: %ux%u@%ls%s", m.width, m.height,
+-      refresh.c_str(), m.preferred ? "*" : "");
++    DEBUG_INFO("%ls: %ux%u@%ls%s", ExtraModeName(slot).c_str(),
++      m.width, m.height, refresh.c_str(), m.preferred ? "*" : "");
+     displayModes.push_back(m);
+     hasPreferred = m.preferred;
+   }
+@@ -93,7 +99,7 @@ TransportInstances CSettings::LoadTransportInstances() const
+   return instances;
+ }
+ 
+-bool CSettings::SetExtraMode(const DisplayMode& mode)
++bool CSettings::SetExtraMode(const DisplayMode& mode, unsigned slot)
+ {
+   WCHAR buf[64];
+   const std::wstring refresh = LGFormatRefreshRate(mode.refresh100uHz);
+@@ -116,7 +122,8 @@ bool CSettings::SetExtraMode(const DisplayMode& mode)
+     return false;
+   }
+ 
+-  const WCHAR* valueName = L"ExtraMode";
++  const std::wstring name = ExtraModeName(slot);
++  const WCHAR* valueName = name.c_str();
+   const DWORD  cb = (DWORD)((wcslen(buf) + 1) * sizeof(WCHAR));
+ 
+   ec = RegSetValueExW(hKey, valueName, 0, REG_SZ,
+@@ -186,9 +193,10 @@ std::wstring CSettings::ReadStringValue(const wchar_t* name, const wchar_t* defa
+   return std::wstring(buf.data());
+ }
+ 
+-bool CSettings::GetExtraMode(DisplayMode& mode)
++bool CSettings::GetExtraMode(DisplayMode& mode, unsigned slot)
+ {
+-  std::wstring extraMode = ReadStringValue(L"ExtraMode", NULL);
++  std::wstring extraMode =
++    ReadStringValue(ExtraModeName(slot).c_str(), NULL);
+   if (extraMode.empty())
+     return false;
+ 
+diff --git a/idd/LGIdd/config/CSettings.h b/idd/LGIdd/config/CSettings.h
+index d4874d23..24091ae1 100644
+--- a/idd/LGIdd/config/CSettings.h
++++ b/idd/LGIdd/config/CSettings.h
+@@ -44,10 +44,12 @@ class CSettings
+ 
+     CSettings();
+ 
+-    DisplayModes LoadModes();
++    // Each monitor (slot) has its own extra mode: value ExtraMode for slot 0,
++    // ExtraMode1..3 for the others.
++    DisplayModes LoadModes(unsigned slot = 0);
+     TransportInstances LoadTransportInstances() const;
+-    bool SetExtraMode(const DisplayMode & mode);
+-    bool GetExtraMode(DisplayMode & mode);
++    bool SetExtraMode(const DisplayMode & mode, unsigned slot = 0);
++    bool GetExtraMode(DisplayMode & mode, unsigned slot = 0);
+     unsigned GetDefaultRefresh100uHz() const;
+ 
+     std::wstring ReadStringValue(const wchar_t* name, const wchar_t* defaultValue = nullptr);
+diff --git a/idd/LGIdd/display/CDeviceContext.cpp b/idd/LGIdd/display/CDeviceContext.cpp
+index 54a77b13..2e73d2c9 100644
+--- a/idd/LGIdd/display/CDeviceContext.cpp
++++ b/idd/LGIdd/display/CDeviceContext.cpp
+@@ -37,44 +37,53 @@
+ 
+ static const UINT IDDCX_VERSION_1_10 = 0x1A00;
+ 
+-namespace
+-{
+-  // Clients of the extra monitors may only watch: their cursor, resolution
+-  // and recovery requests are refused.
+-  class CSecondaryActions final : public ITransportActions
+-  {
+-  public:
+-    InteractionResult OnSetCursorPos(
+-      const SourceKey&, int32_t, int32_t) override
+-    {
+-      return InteractionResult::UNAVAILABLE;
+-    }
+-
+-    InteractionResult OnSetResolution(
+-      const SourceKey&, uint32_t, uint32_t) override
+-    {
+-      return InteractionResult::UNAVAILABLE;
+-    }
+-
+-    bool OnRecoveryAction(const RecoveryAction&) override
+-    {
+-      return false;
+-    }
+-  };
+-
+-  CSecondaryActions s_secondaryActions;
+-}
++static_assert(LGIDD_MAX_MONITORS == LGPipeMsg::MAX_SLOTS,
++  "The Helper pipe protocol must address every monitor slot");
+ 
+ CDeviceContext::CDeviceContext(WDFDEVICE wdfDevice) :
+   m_wdfDevice(wdfDevice),
+-  m_slotCount(CSettings::GetMonitorCount()),
+-  m_displayConfiguration(g_settings)
++  m_slotCount(CSettings::GetMonitorCount())
+ {
+   if (m_slotCount > 1)
+     DEBUG_INFO("Configured for %u monitors", m_slotCount);
+ 
++  // Every slot feeds its input into slot 0's hub so that a single owner
++  // drives the shared LGInput device.
+   for (UINT i = 0; i < m_slotCount; ++i)
+-    m_slots[i].transport = CreateTransport(i);
++  {
++    m_slots[i].display.SetSlot(i);
++    m_slots[i].actions.Init(this, i);
++    m_slots[i].transport = CreateTransport(i,
++      i && m_slots[0].transport ? &m_slots[0].transport->InputHub() :
++      nullptr);
++  }
++}
++
++InteractionResult CDeviceContext::CSlotActions::OnSetCursorPos(
++  const SourceKey& source, int32_t x, int32_t y)
++{
++  UNREFERENCED_PARAMETER(source);
++  return g_pipe.SetCursorPos(m_slot, x, y) ?
++    InteractionResult::ACCEPTED : InteractionResult::UNAVAILABLE;
++}
++
++InteractionResult CDeviceContext::CSlotActions::OnSetResolution(
++  const SourceKey& source, uint32_t width, uint32_t height)
++{
++  UNREFERENCED_PARAMETER(source);
++  return m_owner->SetResolution(m_slot, width, height);
++}
++
++UINT CDeviceContext::GetSlotFromEdid(const void * edid, UINT size) const
++{
++  // Bytes 12-15 of the base block hold the serial number, slot + 1.
++  if (!edid || size < 16)
++    return 0;
++
++  const BYTE * data   = static_cast<const BYTE *>(edid);
++  const UINT   serial = (UINT)data[12] | ((UINT)data[13] << 8) |
++    ((UINT)data[14] << 16) | ((UINT)data[15] << 24);
++  return serial >= 1 && serial <= m_slotCount ? serial - 1 : 0;
+ }
+ 
+ CDeviceContext::~CDeviceContext()
+@@ -320,16 +329,21 @@ void CDeviceContext::InitAdapter()
+     return;
+   }
+   DEBUG_TRACE("Loading configured display modes");
+-  if (!m_displayConfiguration.Load(*m_slots[0].transport))
+-  {
+-    Atomic::Store(m_initInProgress, 0);
+-    return;
+-  }
++  // Each monitor's modes are checked against its own frame capacity.
++  for (UINT i = 0; i < m_slotCount; ++i)
++    if (!m_slots[i].display.Load(*m_slots[i].transport))
++    {
++      if (i)
++        DEBUG_ERROR("No usable display modes (monitor %u)", i);
++      Atomic::Store(m_initInProgress, 0);
++      return;
++    }
+   DEBUG_TRACE("Initializing monitor EDID");
+-  m_displayConfiguration.InitializeEdid(CanProcessFP16());
++  for (UINT i = 0; i < m_slotCount; ++i)
++    m_slots[i].display.InitializeEdid(CanProcessFP16());
+ 
+   const CDisplayConfiguration::Description description =
+-    m_displayConfiguration.GetDescription();
++    m_slots[0].display.GetDescription();
+   DEBUG_INFO("Initializing adapter with %llu modes and a %u-byte EDID",
+     (unsigned long long)description.modeCount,
+     (UINT)description.edid.size());
+@@ -386,7 +400,8 @@ void CDeviceContext::InitAdapter()
+     m_canProcessFP16 = false;
+     // The monitor has not been created yet, so replace the provisional HDR
+     // EDID before Windows can observe it.
+-    m_displayConfiguration.RebuildEdid(false);
++    for (UINT i = 0; i < m_slotCount; ++i)
++      m_slots[i].display.RebuildEdid(false);
+     caps.Flags = (IDDCX_ADAPTER_FLAGS)(caps.Flags & ~IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16);
+     ZeroMemory(&initOut, sizeof(initOut));
+     status = IddCxAdapterInitAsync(&init, &initOut);
+@@ -462,7 +477,7 @@ void CDeviceContext::FinishAdapterInit()
+ void CDeviceContext::FinishInit(UINT slot)
+ {
+   CDisplayConfiguration::Description description =
+-    m_displayConfiguration.GetDescription();
++    m_slots[slot].display.GetDescription();
+ 
+   // Slot 0 keeps the original EDID; the others need a distinct serial so
+   // Windows treats them as separate monitors.
+@@ -487,12 +502,9 @@ void CDeviceContext::ReplugMonitor(UINT slot)
+ 
+ void CDeviceContext::ReloadSettings()
+ {
+-  if (!m_displayConfiguration.ReloadSettings(*m_slots[0].transport))
+-    return;
+-
+-  // The mode list is shared by every monitor.
+   for (UINT i = 0; i < m_slotCount; ++i)
+-    ReplugMonitor(i);
++    if (m_slots[i].display.ReloadSettings(*m_slots[i].transport))
++      ReplugMonitor(i);
+ }
+ 
+ void CDeviceContext::OnMonitorDestroyed(UINT slot, IDDCX_MONITOR monitor)
+@@ -515,41 +527,34 @@ void CDeviceContext::OnSwapChainReady(UINT slot)
+   const CMonitorManager::ReadyAction action =
+     m_slots[slot].monitor.OnSwapChainReady();
+ 
+-  // Mode requests, and with them the Helper display mode, belong to slot 0.
+-  if (slot)
+-  {
+-    if (action.replug)
+-      m_slots[slot].monitor.QueueReplug();
+-    return;
+-  }
+-
+   // Do not expose the context to pipe reload requests until the initial swap
+   // chain has reached the same ready state used by the replug gate.
+-  g_pipe.SetDeviceContext(this);
++  if (slot == 0)
++    g_pipe.SetDeviceContext(this);
+ 
+   if (action.replug)
+-    m_slots[0].monitor.QueueReplug();
++    m_slots[slot].monitor.QueueReplug();
+   else if (action.setMode)
+-    g_pipe.SetDisplayMode(
++    g_pipe.SetDisplayMode(slot,
+       action.mode.width, action.mode.height, action.mode.refresh100uHz);
+ }
+ 
+ // Display configuration
+ 
+ InteractionResult CDeviceContext::SetResolution(
+-  uint32_t width, uint32_t height)
++  UINT slot, uint32_t width, uint32_t height)
+ {
+   const CDisplayConfiguration::ResolutionResult result =
+-    m_displayConfiguration.SetResolution(
+-      width, height, *m_slots[0].transport);
++    m_slots[slot].display.SetResolution(
++      width, height, *m_slots[slot].transport);
+ 
+   switch (result.status)
+   {
+     case CDisplayConfiguration::ResolutionStatus::SUCCESS:
+-      m_slots[0].monitor.RequestMode(result.mode);
++      m_slots[slot].monitor.RequestMode(result.mode);
+       // IddCxMonitorUpdateModes[2] does not invalidate Windows' cached mode
+       // list, so depart and re-arrive the monitor to rebuild the topology.
+-      ReplugMonitor(0);
++      ReplugMonitor(slot);
+       return InteractionResult::ACCEPTED;
+ 
+     case CDisplayConfiguration::ResolutionStatus::TOO_LARGE:
+@@ -731,10 +736,7 @@ bool CDeviceContext::SetupTransport(UINT slot, size_t alignSize)
+       return false;
+   }
+ 
+-  // Input is carried by the primary monitor only.
+-  if (slot)
+-    return true;
+-
++  // Every slot shares slot 0's input hub; starting it again is a no-op.
+   if (!transport.Input().Start(g_inputPipeServer))
+   {
+     DEBUG_ERROR("Failed to start input transport");
+@@ -766,14 +768,14 @@ void CDeviceContext::TransportTimer()
+ 
+   m_slots[0].transport->Process(*this);
+   for (UINT i = 1; i < m_slotCount; ++i)
+-    m_slots[i].transport->Process(s_secondaryActions);
++    m_slots[i].transport->Process(m_slots[i].actions);
+ }
+ 
+ InteractionResult CDeviceContext::OnSetCursorPos(
+   const SourceKey& source, int32_t x, int32_t y)
+ {
+   UNREFERENCED_PARAMETER(source);
+-  return g_pipe.SetCursorPos(x, y) ?
++  return g_pipe.SetCursorPos(0, x, y) ?
+     InteractionResult::ACCEPTED : InteractionResult::UNAVAILABLE;
+ }
+ 
+@@ -781,7 +783,7 @@ InteractionResult CDeviceContext::OnSetResolution(const SourceKey& source,
+   uint32_t width, uint32_t height)
+ {
+   UNREFERENCED_PARAMETER(source);
+-  return SetResolution(width, height);
++  return SetResolution(0, width, height);
+ }
+ 
+ bool CDeviceContext::OnRecoveryAction(const RecoveryAction& action)
+diff --git a/idd/LGIdd/display/CDeviceContext.h b/idd/LGIdd/display/CDeviceContext.h
+index 4348e287..1b1e7b79 100644
+--- a/idd/LGIdd/display/CDeviceContext.h
++++ b/idd/LGIdd/display/CDeviceContext.h
+@@ -50,18 +50,42 @@ private:
+   bool              m_transportOpened = false;
+   std::atomic<LONG> m_initInProgress  = 0;
+ 
+-  // One virtual monitor per slot, each streaming through its own transport.
+-  // Slot 0 is the primary monitor: it alone carries input, clipboard,
+-  // dynamic resolution and recovery. Other slots carry frames and cursor.
++  // Requests from the client of a slot other than 0. Such slots have their
++  // own resolution and cursor warp but take no part in recovery.
++  class CSlotActions final : public ::ITransportActions
++  {
++  private:
++    CDeviceContext * m_owner = nullptr;
++    UINT             m_slot  = 0;
++
++  public:
++    void Init(CDeviceContext * owner, UINT slot)
++    {
++      m_owner = owner;
++      m_slot  = slot;
++    }
++
++    InteractionResult OnSetCursorPos(
++      const SourceKey& source, int32_t x, int32_t y) override;
++    InteractionResult OnSetResolution(const SourceKey& source,
++      uint32_t width, uint32_t height) override;
++    bool OnRecoveryAction(const RecoveryAction&) override { return false; }
++  };
++
++  // One virtual monitor per slot, each streaming through its own transport
++  // and with its own mode list. Slot 0 is the primary monitor: it alone
++  // carries clipboard and recovery and owns the input hub that every slot
++  // feeds.
+   struct Slot
+   {
+     std::unique_ptr<CTransportManager> transport;
+     CMonitorManager                    monitor;
++    CDisplayConfiguration              display{g_settings};
++    CSlotActions                       actions;
+   };
+ 
+-  Slot                  m_slots[LGIDD_MAX_MONITORS];
+-  UINT                  m_slotCount = 1;
+-  CDisplayConfiguration m_displayConfiguration;
++  Slot m_slots[LGIDD_MAX_MONITORS];
++  UINT m_slotCount = 1;
+ 
+   WDFTIMER m_transportTimer     = nullptr;
+   bool     m_recoveryHandlerSet = false;
+@@ -102,7 +126,8 @@ private:
+   InteractionResult OnSetResolution(const SourceKey& source,
+     uint32_t width, uint32_t height) override;
+   bool OnRecoveryAction(const RecoveryAction& action) override;
+-  InteractionResult SetResolution(uint32_t width, uint32_t height);
++  InteractionResult SetResolution(
++    UINT slot, uint32_t width, uint32_t height);
+ 
+ public:
+   explicit CDeviceContext(_In_ WDFDEVICE wdfDevice);
+@@ -133,10 +158,14 @@ public:
+     return *m_slots[slot].transport;
+   }
+ 
+-  CDisplayConfiguration& GetDisplayConfiguration()
++  CDisplayConfiguration& GetDisplayConfiguration(UINT slot)
+   {
+-    return m_displayConfiguration;
++    return m_slots[slot < m_slotCount ? slot : 0].display;
+   }
++
++  // Monitor description callbacks have no monitor object yet; they find
++  // the slot from the EDID serial set in FinishInit.
++  UINT GetSlotFromEdid(const void * edid, UINT size) const;
+ };
+ 
+ struct CDeviceContextWrapper
+diff --git a/idd/LGIdd/display/CDisplayConfiguration.cpp b/idd/LGIdd/display/CDisplayConfiguration.cpp
+index d974f4de..190052ec 100644
+--- a/idd/LGIdd/display/CDisplayConfiguration.cpp
++++ b/idd/LGIdd/display/CDisplayConfiguration.cpp
+@@ -53,7 +53,7 @@ CDisplayConfiguration::CDisplayConfiguration(CSettings& settings) :
+ bool CDisplayConfiguration::LoadModes(const FrameCaps& caps)
+ {
+   const CSettings::DisplayModes configuredModes =
+-    m_settings.LoadModes();
++    m_settings.LoadModes(m_slot);
+ 
+   // Build the new mode list into a local first so readers never observe a
+   // reallocation of the live container. Publishing it is a pointer swap.
+@@ -129,14 +129,14 @@ bool CDisplayConfiguration::ReloadSettings(
+ 
+     bool settingsUpdated = true;
+     CSettings::DisplayMode extraMode = {};
+-    if (m_settings.GetExtraMode(extraMode))
++    if (m_settings.GetExtraMode(extraMode, m_slot))
+     {
+       const unsigned refresh100uHz =
+         m_settings.GetDefaultRefresh100uHz();
+       if (extraMode.refresh100uHz != refresh100uHz)
+       {
+         extraMode.refresh100uHz = refresh100uHz;
+-        settingsUpdated = m_settings.SetExtraMode(extraMode);
++        settingsUpdated = m_settings.SetExtraMode(extraMode, m_slot);
+       }
+     }
+ 
+@@ -194,7 +194,7 @@ CDisplayConfiguration::SetResolution(
+ 
+   {
+     CSRWExclusiveLock reloadLock(m_reloadLock);
+-    if (!m_settings.SetExtraMode(mode))
++    if (!m_settings.SetExtraMode(mode, m_slot))
+       result.status = ResolutionStatus::SETTINGS_FAILED;
+     else if (!LoadModes(caps))
+       result.status = ResolutionStatus::MODES_FAILED;
+diff --git a/idd/LGIdd/display/CDisplayConfiguration.h b/idd/LGIdd/display/CDisplayConfiguration.h
+index 30cc2cae..c848968b 100644
+--- a/idd/LGIdd/display/CDisplayConfiguration.h
++++ b/idd/LGIdd/display/CDisplayConfiguration.h
+@@ -59,6 +59,7 @@ public:
+ 
+ private:
+   CSettings& m_settings;
++  unsigned   m_slot = 0;
+ 
+   // Registry-backed changes are serialized before publishing a replacement
+   // mode list. Readers only hold m_modeLock long enough to take a snapshot.
+@@ -75,6 +76,9 @@ private:
+ public:
+   explicit CDisplayConfiguration(CSettings& settings);
+ 
++  // Selects the monitor whose extra mode this configuration owns.
++  void SetSlot(unsigned slot) { m_slot = slot; }
++
+   CDisplayConfiguration(const CDisplayConfiguration&) = delete;
+   CDisplayConfiguration& operator=(const CDisplayConfiguration&) = delete;
+ 
+diff --git a/idd/LGIdd/ipc/CPipeServer.cpp b/idd/LGIdd/ipc/CPipeServer.cpp
+index 3cd8cd86..ca9d4d82 100644
+--- a/idd/LGIdd/ipc/CPipeServer.cpp
++++ b/idd/LGIdd/ipc/CPipeServer.cpp
+@@ -22,6 +22,7 @@
+ #include "CClipboardRing.h"
+ #include "CDebug.h"
+ #include "CSRWLock.h"
++#include "config/CSettings.h"
+ #include "display/CDeviceContext.h"
+ 
+ #include <sddl.h>
+@@ -470,6 +471,10 @@ bool CPipeServer::OnPipeMessage(const void * message, size_t size)
+         msg.clipboardReset.epoch, msg.clipboardReset.reason);
+       return true;
+ 
++    case LGPipeMsg::DISPLAY_LAYOUT:
++      HandleDisplayLayout(msg);
++      return true;
++
+     default:
+       DEBUG_ERROR("Unknown message type %d", msg.type);
+       return false;
+@@ -498,8 +503,11 @@ void CPipeServer::ClipboardResetPeer(uint64_t epoch, uint32_t reason)
+ 
+ void CPipeServer::QueueMsgLocked(const LGPipeMsg & msg)
+ {
++  // Display modes are latched per monitor.
+   for (LGPipeMsg & queued : m_queue)
+-    if (queued.type == msg.type)
++    if (queued.type == msg.type &&
++        (msg.type != LGPipeMsg::SETDISPLAYMODE ||
++         queued.displayMode.slot == msg.displayMode.slot))
+     {
+       queued = msg;
+       return;
+@@ -524,6 +532,63 @@ void CPipeServer::HandleReloadSettings()
+     m_deviceContext->ReloadSettings();
+ }
+ 
++void CPipeServer::HandleDisplayLayout(const LGPipeMsg & msg)
++{
++  // A single monitor keeps the upstream whole-desktop pointer mapping.
++  if (CSettings::GetMonitorCount() < 2)
++    return;
++
++  const auto & layout = msg.displayLayout;
++  const LayoutRect rect = { layout.x, layout.y, layout.width, layout.height };
++  CSRWExclusiveLock lock(m_layoutLock);
++  if (layout.slot == LGPipeMsg::LAYOUT_DESKTOP)
++  {
++    m_layoutDesktop = rect;
++    for (LayoutRect & slot : m_layoutSlot)
++      slot = {};
++    return;
++  }
++
++  if (layout.slot >= LGPipeMsg::MAX_SLOTS)
++    return;
++
++  m_layoutSlot[layout.slot] = rect;
++  DEBUG_INFO("Monitor %u is at %d,%d %dx%d of desktop %d,%d %dx%d",
++    layout.slot, rect.x, rect.y, rect.width, rect.height,
++    m_layoutDesktop.x, m_layoutDesktop.y,
++    m_layoutDesktop.width, m_layoutDesktop.height);
++}
++
++static uint16_t MapPointerAxis(
++  uint16_t value, int64_t offset, int64_t size, int64_t total)
++{
++  // Round up so a monitor's first pixel never lands on its neighbour; a
++  // monitor covering the whole desktop maps every value onto itself.
++  const int64_t mapped =
++    (offset * 32768 + (int64_t)value * size + total - 1) / total;
++  return (uint16_t)(mapped < 0 ? 0 : mapped > 32767 ? 32767 : mapped);
++}
++
++bool CPipeServer::MapAbsolutePointer(
++  unsigned slot, uint16_t & x, uint16_t & y) const
++{
++  if (slot >= LGPipeMsg::MAX_SLOTS)
++    return false;
++
++  CSRWSharedLock lock(m_layoutLock);
++  const LayoutRect & monitor = m_layoutSlot[slot];
++  const LayoutRect & desktop = m_layoutDesktop;
++  if (monitor.width <= 0 || monitor.height <= 0 ||
++      desktop.width <= 0 || desktop.height <= 0)
++    return false;
++
++  x = MapPointerAxis(x, (int64_t)monitor.x - desktop.x,
++    monitor.width, desktop.width);
++  y = MapPointerAxis(y, (int64_t)monitor.y - desktop.y,
++    monitor.height, desktop.height);
++  return true;
++}
++
+ void CPipeServer::HandleRecovery(const LGPipeMsg & msg)
+ {
+   CSRWExclusiveLock queueLock(m_queueLock);
+@@ -625,7 +690,7 @@ void CPipeServer::ClearRecoveryHandler(void * opaque)
+   m_recoveryOpaque        = nullptr;
+ }
+ 
+-bool CPipeServer::SetCursorPos(int32_t x, int32_t y)
++bool CPipeServer::SetCursorPos(uint32_t slot, int32_t x, int32_t y)
+ {
+   // do not send cursor messages if we are not connected or they will end up queued
+   if (!m_endpoint.IsConnected())
+@@ -636,12 +701,13 @@ bool CPipeServer::SetCursorPos(int32_t x, int32_t y)
+   msg.type       = LGPipeMsg::SETCURSORPOS;
+   msg.curorPos.x = x;
+   msg.curorPos.y = y;
++  msg.curorPos.slot = slot;
+   // Cursor position is transient. If the connection is lost during this
+   // write, drop it instead of replaying stale coordinates after reconnect.
+   return m_endpoint.Send(&msg, sizeof(msg));
+ }
+ 
+-void CPipeServer::SetDisplayMode(
++void CPipeServer::SetDisplayMode(uint32_t slot,
+   uint32_t width, uint32_t height, uint32_t refresh100uHz)
+ {
+   LGPipeMsg msg = {};
+@@ -650,6 +716,7 @@ void CPipeServer::SetDisplayMode(
+   msg.displayMode.width          = width;
+   msg.displayMode.height         = height;
+   msg.displayMode.refresh100uHz = refresh100uHz;
++  msg.displayMode.slot          = slot;
+   WriteMsg(msg);
+ }
+ 
+diff --git a/idd/LGIdd/ipc/CPipeServer.h b/idd/LGIdd/ipc/CPipeServer.h
+index 8d1613e3..b0ea9d89 100644
+--- a/idd/LGIdd/ipc/CPipeServer.h
++++ b/idd/LGIdd/ipc/CPipeServer.h
+@@ -81,6 +81,15 @@ class CPipeServer : private IPipeEndpointHandler,
+     uint64_t  m_recoveryActiveRoute   = 0;
+     uint64_t  m_recoveryNewestRoute   = 0;
+ 
++    // Desktop rectangles reported by the Helper; width 0 is unknown.
++    struct LayoutRect
++    {
++      int32_t x, y, width, height;
++    };
++    mutable CSRWLock m_layoutLock;
++    LayoutRect       m_layoutDesktop = {};
++    LayoutRect       m_layoutSlot[LGPipeMsg::MAX_SLOTS] = {};
++
+     CSRWLock         m_deviceContextLock;
+     CDeviceContext * m_deviceContext = nullptr;
+ 
+@@ -106,6 +115,7 @@ class CPipeServer : private IPipeEndpointHandler,
+     void QueueMsgLocked(const LGPipeMsg & msg);
+ 
+     void HandleReloadSettings();
++    void HandleDisplayLayout(const LGPipeMsg & msg);
+     void HandleRecovery(const LGPipeMsg & msg);
+     bool ClearClipboardAuthorityInternal(
+       WDFFILEOBJECT owner, bool closing);
+@@ -134,9 +144,12 @@ class CPipeServer : private IPipeEndpointHandler,
+     bool ClearClipboardAuthority(WDFFILEOBJECT owner = nullptr);
+     void CloseClipboardAuthorityFile(WDFFILEOBJECT owner);
+ 
+-    bool SetCursorPos(int32_t x, int32_t y);
+-    void SetDisplayMode(
++    bool SetCursorPos(uint32_t slot, int32_t x, int32_t y);
++    void SetDisplayMode(uint32_t slot,
+       uint32_t width, uint32_t height, uint32_t refresh100uHz);
++    // Maps absolute pointer coordinates (0..32767) relative to a monitor
++    // onto the virtual desktop. False until the Helper reported the layout.
++    bool MapAbsolutePointer(unsigned slot, uint16_t & x, uint16_t & y) const;
+     void SetGPUStatus(bool software);
+     void ResolutionRejected(uint32_t width, uint32_t height,
+       uint32_t requiredSizeMiB);
+diff --git a/idd/LGIdd/transport/CInputHub.cpp b/idd/LGIdd/transport/CInputHub.cpp
+index caffd930..9736543e 100644
+--- a/idd/LGIdd/transport/CInputHub.cpp
++++ b/idd/LGIdd/transport/CInputHub.cpp
+@@ -21,6 +21,7 @@
+ #include "transport/CInputHub.h"
+ 
+ #include "input/IInputSink.h"
++#include "ipc/CPipeServer.h"
+ #include "Seq.h"
+ 
+ static bool SameClient(const SourceKey& left, const SourceKey& right)
+@@ -103,6 +104,12 @@ InputResult CInputHub::Source::SendMouseAbsolute(
+   const InputSourceId& source,
+   uint16_t x, uint16_t y, int32_t wheel, uint32_t buttons)
+ {
++  // Clients send coordinates relative to their own monitor while the HID
++  // pointer spans the virtual desktop. Until the Helper has reported where
++  // an extra monitor is, keep only its buttons and wheel; slot 0 passes
++  // through unchanged.
++  if (!g_pipe.MapAbsolutePointer(slot, x, y) && slot)
++    return owner->SendMouseRelative(Key(source), 0, 0, wheel, buttons);
+   return owner->SendMouseAbsolute(Key(source), x, y, wheel, buttons);
+ }
+ 
+@@ -118,7 +125,7 @@ InputResult CInputHub::Source::Reset(const InputSourceId& source)
+ }
+ 
+ bool CInputHub::Bind(
+-  BackendId backend, uint32_t epoch, IInputSource& input)
++  BackendId backend, uint32_t epoch, IInputSource& input, unsigned slot)
+ {
+   CSRWExclusiveLock lifecycleLock(m_lifecycleLock);
+   if (!backend || !epoch)
+@@ -138,6 +145,7 @@ bool CInputHub::Bind(
+         source.backend  = backend;
+         source.epoch    = epoch;
+         source.endpoint = &input;
++        source.slot     = slot;
+         source.active   = true;
+         source.reserved = true;
+         selected        = &source;
+@@ -342,13 +350,13 @@ void CInputHub::RevokeInteraction(BackendId backend, uint32_t epoch)
+   AdvanceInteractionSerial();
+ }
+ 
+-bool CInputHub::TakeFailure(SourceKey& source)
++bool CInputHub::TakeFailure(SourceKey& source, unsigned monitor)
+ {
+   CSRWSharedLock lifecycleLock(m_lifecycleLock);
+   CSRWExclusiveLock lock(m_lock);
+   for (Source& slot : m_sources)
+   {
+-    if (!slot.failurePending)
++    if (!slot.failurePending || slot.slot != monitor)
+       continue;
+     source.backend = slot.backend;
+     source.epoch   = slot.epoch;
+diff --git a/idd/LGIdd/transport/CInputHub.h b/idd/LGIdd/transport/CInputHub.h
+index 9d76d111..d8a4a578 100644
+--- a/idd/LGIdd/transport/CInputHub.h
++++ b/idd/LGIdd/transport/CInputHub.h
+@@ -49,6 +49,8 @@ private:
+     BackendId     backend = 0;
+     uint32_t      epoch   = 0;
+     IInputSource * endpoint = nullptr;
++    // The monitor whose client feeds this source.
++    unsigned       slot    = 0;
+     bool           running = false;
+     bool           active = false;
+     bool           reserved = false;
+@@ -113,14 +115,16 @@ public:
+   CInputHub(const CInputHub&) = delete;
+   CInputHub& operator=(const CInputHub&) = delete;
+ 
+-  bool Bind(BackendId backend, uint32_t epoch, IInputSource& source);
++  bool Bind(BackendId backend, uint32_t epoch, IInputSource& source,
++    unsigned slot = 0);
+   void Unbind(BackendId backend, uint32_t epoch);
+   InteractionResult CheckInteraction(
+     SourceKey& source, InteractionPermit& permit);
+   void CommitInteraction(
+     const SourceKey& source, const InteractionPermit& permit);
+   void RevokeInteraction(BackendId backend, uint32_t epoch);
+-  bool TakeFailure(SourceKey& source);
++  // Only reports failures of sources bound for the given slot.
++  bool TakeFailure(SourceKey& source, unsigned slot = 0);
+ 
+   bool Start(IInputSink& sink) override;
+   void Stop() override;
+diff --git a/idd/LGIdd/transport/CTransportManager.cpp b/idd/LGIdd/transport/CTransportManager.cpp
+index c690d884..e212a263 100644
+--- a/idd/LGIdd/transport/CTransportManager.cpp
++++ b/idd/LGIdd/transport/CTransportManager.cpp
+@@ -123,8 +123,9 @@ CTransportManager::Entry::~Entry()
+     CloseHandle(idleEvent);
+ }
+ 
+-CTransportManager::CTransportManager(bool clipboard) :
+-  m_tex(m_frameRev), m_clipboard(g_pipe.Clipboard(), clipboard)
++CTransportManager::CTransportManager(unsigned slot, CInputHub * input) :
++  m_tex(m_frameRev), m_slot(slot), m_input(input ? *input : m_ownInput),
++  m_clipboard(g_pipe.Clipboard(), slot == 0)
+ {
+   m_phaseIdle    = CreateEvent(nullptr, TRUE, TRUE, nullptr);
+   m_stoppedEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+@@ -604,7 +605,7 @@ bool CTransportManager::AddServices(Entry& entry)
+   else if (attach && !inputAdded && !inputFailed && !inputAbsent)
+   {
+     IInputSource * input = transport->Input();
+-    if (input && m_input.Bind(id, epoch, *input))
++    if (input && m_input.Bind(id, epoch, *input, m_slot))
+     {
+       CSRWExclusiveLock entryLock(entry.lock);
+       entry.inputAdded = true;
+@@ -727,7 +728,7 @@ void CTransportManager::HandleServiceFailures()
+   }
+ 
+   SourceKey source;
+-  while (m_input.TakeFailure(source))
++  while (m_input.TakeFailure(source, m_slot))
+   {
+     Entry * entries[FRAME_MAX_SINKS] = {};
+     const unsigned count = Entries(entries);
+@@ -1683,7 +1684,9 @@ void CTransportManager::Stop()
+     RemoveServices(*entries[i - 1]);
+   }
+ 
+-  m_input.Stop();
++  // A shared hub belongs to slot 0's manager.
++  if (&m_input == &m_ownInput)
++    m_input.Stop();
+   m_clipboard.Stop();
+ 
+   for (unsigned i = count; i > 0; --i)
+diff --git a/idd/LGIdd/transport/CTransportManager.h b/idd/LGIdd/transport/CTransportManager.h
+index c1c557d9..85040c74 100644
+--- a/idd/LGIdd/transport/CTransportManager.h
++++ b/idd/LGIdd/transport/CTransportManager.h
+@@ -135,7 +135,9 @@ private:
+   CControlHub                         m_control;
+   CFrameHub                           m_frames;
+   CTexHub                             m_tex;
+-  CInputHub                           m_input;
++  unsigned                             m_slot        = 0;
++  CInputHub                           m_ownInput;
++  CInputHub                          & m_input;
+   CClipboardHub                       m_clipboard;
+   CRecoveryHub                        m_recovery;
+   Entry                              * m_primary     = nullptr;
+@@ -178,9 +180,10 @@ private:
+   void RetryFrame(Entry& entry, uint64_t now);
+ 
+ public:
+-  // Only the manager created with clipboard=true owns the Helper clipboard
+-  // channel.
+-  explicit CTransportManager(bool clipboard = true);
++  // Only slot 0 owns the Helper clipboard channel. Given an input hub, the
++  // manager feeds its input sources into it (as slot `slot`) instead of
++  // using its own.
++  explicit CTransportManager(unsigned slot = 0, CInputHub * input = nullptr);
+   ~CTransportManager();
+ 
+   CTransportManager(const CTransportManager&) = delete;
+@@ -209,4 +212,5 @@ public:
+   uint64_t FrameRev() const;
+   IControlTransport& Control();
+   IInputTransport& Input();
++  CInputHub& InputHub() { return m_input; }
+ };
+diff --git a/idd/LGIdd/transport/TransportFactory.cpp b/idd/LGIdd/transport/TransportFactory.cpp
+index b472b08c..45109a0c 100644
+--- a/idd/LGIdd/transport/TransportFactory.cpp
++++ b/idd/LGIdd/transport/TransportFactory.cpp
+@@ -56,10 +56,11 @@ namespace
+     "Every transport kind must have a provider");
+ 
+   std::unique_ptr<CTransportManager> Build(
+-    const ResolvedTransportInstances& instances, bool clipboard = true)
++    const ResolvedTransportInstances& instances, unsigned slot = 0,
++    CInputHub * input = nullptr)
+   {
+     std::unique_ptr<CTransportManager> manager(
+-      new (std::nothrow) CTransportManager(clipboard));
++      new (std::nothrow) CTransportManager(slot, input));
+     if (!manager)
+       return std::unique_ptr<CTransportManager>();
+ 
+@@ -71,19 +72,22 @@ namespace
+   }
+ }
+ 
+-std::unique_ptr<CTransportManager> CreateTransport(unsigned slot)
++std::unique_ptr<CTransportManager> CreateTransport(
++  unsigned slot, CInputHub * input)
+ {
+   if (slot)
+   {
+-    // Input, clipboard, resolution and recovery stay with slot 0.
++    // Clipboard and recovery stay with slot 0. The id must not collide with
++    // slot 0's backends in the shared input hub.
+     ResolvedTransportInstance instance;
+     instance.config          = DefaultTransportInstances().front();
+-    instance.config.services =
+-      TRANSPORT_SERVICE_FRAME | TRANSPORT_SERVICE_CONTROL;
++    instance.config.id       = SLOT_BACKEND_ID_BASE + slot;
++    instance.config.services = TRANSPORT_SERVICE_FRAME |
++      TRANSPORT_SERVICE_CONTROL | TRANSPORT_SERVICE_INPUT;
+     instance.config.settings = L"shmOffset=" + std::to_wstring(slot);
+     instance.kindIndex       = 0; // LGMP
+     instance.primary         = true;
+-    return Build(ResolvedTransportInstances(1, instance), false);
++    return Build(ResolvedTransportInstances(1, instance), slot, input);
+   }
+ 
+   TransportInstances instances = g_settings.LoadTransportInstances();
+diff --git a/idd/LGIdd/transport/TransportFactory.h b/idd/LGIdd/transport/TransportFactory.h
+index 57fffe27..7d4ead83 100644
+--- a/idd/LGIdd/transport/TransportFactory.h
++++ b/idd/LGIdd/transport/TransportFactory.h
+@@ -22,8 +22,17 @@
+ 
+ #include <memory>
+ 
++#include "transport/TransportConfig.h"
++
++class CInputHub;
+ class CTransportManager;
+ 
++// Backend ids of the extra slots' LGMP instances (configured ids of slot 0
++// must stay below this range).
++static const BackendId SLOT_BACKEND_ID_BASE = 0xFFFFFF00U;
++
+ // Slot 0 is the primary monitor and uses the configured transports. Other
+-// slots get a frame/cursor-only LGMP instance on IVSHMEM (shmDevice + slot).
+-std::unique_ptr<CTransportManager> CreateTransport(unsigned slot);
++// slots get a frame/cursor/input LGMP instance on IVSHMEM (shmDevice + slot)
++// whose input feeds the given hub (slot 0's).
++std::unique_ptr<CTransportManager> CreateTransport(
++  unsigned slot, CInputHub * input = nullptr);
+diff --git a/idd/LGIddHelper/CNotifyWindow.cpp b/idd/LGIddHelper/CNotifyWindow.cpp
+index 58b6911e..642613be 100644
+--- a/idd/LGIddHelper/CNotifyWindow.cpp
++++ b/idd/LGIddHelper/CNotifyWindow.cpp
+@@ -21,6 +21,7 @@
+ #include "CNotifyWindow.h"
+ #include "CClipboardManager.h"
+ #include "CConfigWindow.h"
++#include "CPipeClient.h"
+ #include "Resources.h"
+ #include <CDebug.h>
+ #include <new>
+@@ -135,6 +136,7 @@ LRESULT CNotifyWindow::handleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam)
+     return 0;
+ 
+   case WM_DISPLAYCHANGE:
++    g_pipe.PublishLayout();
+     if (!m_recoveryActive)
+     {
+       scheduleDisplayCheck(DISPLAY_SETTLE_DELAY);
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index afa82400..d00f9e44 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -27,7 +27,9 @@
+ #include "RefreshRate.h"
+ 
+ #include <setupapi.h>
++#include <stdio.h>
+ #include <tchar.h>
++#include <string>
+ #include <vector>
+ 
+ namespace
+@@ -377,6 +379,156 @@ namespace
+     return lastError;
+   }
+ 
++  // The IDD gives monitor slot N the EDID serial number N + 1 (slot 0 keeps
++  // the original serial 1). Read it from the monitor's PnP registry key; the
++  // interface path is \\?\DISPLAY#LGD1DDD#<instance>#{<interface guid>}.
++  bool GetLGSlot(const WCHAR * devicePath, uint32_t& slot)
++  {
++    std::wstring instance = devicePath;
++    if (instance.compare(0, 4, L"\\\\?\\") != 0)
++      return false;
++    instance.erase(0, 4);
++    const size_t guid = instance.rfind(L"#{");
++    if (guid == std::wstring::npos)
++      return false;
++    instance.erase(guid);
++    for (wchar_t& c : instance)
++      if (c == L'#')
++        c = L'\\';
++
++    HDEVINFO devInfo = SetupDiCreateDeviceInfoList(nullptr, nullptr);
++    if (devInfo == INVALID_HANDLE_VALUE)
++      return false;
++
++    bool found = false;
++    SP_DEVINFO_DATA devInfoData = {};
++    devInfoData.cbSize = sizeof(devInfoData);
++    if (SetupDiOpenDeviceInfoW(devInfo, instance.c_str(), nullptr, 0,
++          &devInfoData))
++    {
++      HKEY key = SetupDiOpenDevRegKey(devInfo, &devInfoData,
++        DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
++      if (key != (HKEY)INVALID_HANDLE_VALUE)
++      {
++        DWORD type = 0;
++        DWORD size = 0;
++        if (RegQueryValueExW(key, L"EDID", nullptr, &type, nullptr,
++              &size) == ERROR_SUCCESS && type == REG_BINARY && size >= 16)
++        {
++          std::vector<BYTE> edid(size);
++          if (RegQueryValueExW(key, L"EDID", nullptr, &type, edid.data(),
++                &size) == ERROR_SUCCESS && size >= 16)
++          {
++            const uint32_t serial = (uint32_t)edid[12] |
++              ((uint32_t)edid[13] << 8) | ((uint32_t)edid[14] << 16) |
++              ((uint32_t)edid[15] << 24);
++            if (serial >= 1 && serial <= LGPipeMsg::MAX_SLOTS)
++            {
++              slot  = serial - 1;
++              found = true;
++            }
++          }
++        }
++        RegCloseKey(key);
++      }
++    }
++
++    SetupDiDestroyDeviceInfoList(devInfo);
++    return found;
++  }
++
++  // Lists the active LG displays with their slot and the virtual desktop
++  // (the union of every active display) in desktop pixels.
++  bool QueryLGLayout(std::vector<LGLayoutMonitor>& monitors, RECT& desktop)
++  {
++    for (unsigned int attempt = 0; attempt < 3; ++attempt)
++    {
++      monitors.clear();
++      desktop = {};
++
++      UINT32 pathCount = 0;
++      UINT32 modeCount = 0;
++      LONG result = GetDisplayConfigBufferSizes(
++        QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount);
++      if (result != ERROR_SUCCESS)
++        return false;
++
++      std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
++      std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
++      result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,
++        &pathCount, paths.data(), &modeCount, modes.data(), NULL);
++      if (result == ERROR_INSUFFICIENT_BUFFER)
++        continue;
++      if (result != ERROR_SUCCESS)
++        return false;
++
++      bool haveDesktop = false;
++      for (UINT32 i = 0; i < pathCount; ++i)
++      {
++        const DISPLAYCONFIG_PATH_INFO& path = paths[i];
++        const UINT32 modeIndex = path.sourceInfo.modeInfoIdx;
++        if (modeIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
++            modeIndex >= modeCount ||
++            modes[modeIndex].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
++          continue;
++
++        const DISPLAYCONFIG_SOURCE_MODE& source = modes[modeIndex].sourceMode;
++        RECT rect;
++        rect.left   = source.position.x;
++        rect.top    = source.position.y;
++        rect.right  = rect.left + static_cast<LONG>(source.width);
++        rect.bottom = rect.top  + static_cast<LONG>(source.height);
++        if (!haveDesktop)
++          desktop = rect;
++        else
++          UnionRect(&desktop, &desktop, &rect);
++        haveDesktop = true;
++
++        if (!IsLGPath(path))
++          continue;
++
++        DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
++        sourceName.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++        sourceName.header.size      = sizeof(sourceName);
++        sourceName.header.adapterId = path.sourceInfo.adapterId;
++        sourceName.header.id        = path.sourceInfo.id;
++        if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS)
++          continue;
++
++        LGLayoutMonitor monitor;
++        monitor.slot   = LGLayoutMonitor::UNKNOWN_SLOT;
++        monitor.rect   = rect;
++        monitor.device = sourceName.viewGdiDeviceName;
++
++        DISPLAYCONFIG_TARGET_DEVICE_NAME target = {};
++        target.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
++        target.header.size      = sizeof(target);
++        target.header.adapterId = path.targetInfo.adapterId;
++        target.header.id        = path.targetInfo.id;
++        uint32_t slot = 0;
++        if (DisplayConfigGetDeviceInfo(&target.header) == ERROR_SUCCESS &&
++            GetLGSlot(target.monitorDevicePath, slot))
++          monitor.slot = slot;
++
++        monitors.push_back(monitor);
++      }
++      return haveDesktop;
++    }
++    return false;
++  }
++
++  bool SameLayout(const std::vector<LGLayoutMonitor>& a, const RECT& aDesktop,
++    const std::vector<LGLayoutMonitor>& b, const RECT& bDesktop)
++  {
++    if (!EqualRect(&aDesktop, &bDesktop) || a.size() != b.size())
++      return false;
++    for (size_t i = 0; i < a.size(); ++i)
++      if (a[i].slot != b[i].slot || !EqualRect(&a[i].rect, &b[i].rect) ||
++          a[i].device != b[i].device)
++        return false;
++    return true;
++  }
++
+   uint32_t ActivateFallbackDisplay()
+   {
+     return ActivateDisplay(false);
+@@ -618,9 +770,12 @@ void CPipeClient::StopDisplayModeThread()
+   m_displayModeStop   = nullptr;
+ 
+   CSRWExclusiveLock lock(m_displayModeLock);
+-  m_displayMode       = {};
+-  m_displayModeSerial = 0;
+-  m_hasDisplayMode    = false;
++  for (uint32_t slot = 0; slot < LGPipeMsg::MAX_SLOTS; ++slot)
++  {
++    m_displayMode      [slot] = {};
++    m_displayModeSerial[slot] = 0;
++    m_hasDisplayMode   [slot] = false;
++  }
+ }
+ 
+ bool CPipeClient::ApplyDisplayMode(const LGPipeMsg& msg, LONG& result)
+@@ -635,16 +790,41 @@ bool CPipeClient::ApplyDisplayMode(const LGPipeMsg& msg, LONG& result)
+     return false;
+   }
+ 
++  // Apply the mode to the LG display showing the requested slot. Slot 0
++  // falls back to the first LG display when its EDID cannot be matched.
++  std::vector<LGLayoutMonitor> monitors;
++  RECT desktop;
++  std::wstring device;
++  if (QueryLGLayout(monitors, desktop))
++    for (const LGLayoutMonitor& monitor : monitors)
++      if (monitor.slot == msg.displayMode.slot)
++        device = monitor.device;
++
++  size_t index = SIZE_MAX;
++  for (size_t i = 0; i < displays.size() && !device.empty(); ++i)
++    if (displays[i].isLG &&
++        _wcsicmp(displays[i].device.DeviceName, device.c_str()) == 0)
++      index = i;
++  if (index == SIZE_MAX)
++  {
++    if (msg.displayMode.slot)
++    {
++      result = DISP_CHANGE_FAILED;
++      return false;
++    }
++    index = lgIndex;
++  }
++
+   // Preserve the original mode-application transaction: Windows accepts the
+   // requested values before EnumDisplaySettingsEx necessarily lists the new
+   // mode after a monitor replug.
+-  DEVMODE mode = displays[lgIndex].mode;
++  DEVMODE mode = displays[index].mode;
+   mode.dmPelsWidth        = msg.displayMode.width;
+   mode.dmPelsHeight       = msg.displayMode.height;
+   mode.dmDisplayFrequency = DisplayModeRefresh(msg);
+   mode.dmFields =
+     DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+-  result = ChangeDisplaySettingsEx(displays[lgIndex].device.DeviceName,
++  result = ChangeDisplaySettingsEx(displays[index].device.DeviceName,
+     &mode, NULL, CDS_UPDATEREGISTRY, NULL);
+   return result == DISP_CHANGE_SUCCESSFUL;
+ }
+@@ -652,6 +832,7 @@ bool CPipeClient::ApplyDisplayMode(const LGPipeMsg& msg, LONG& result)
+ void CPipeClient::DisplayModeThread()
+ {
+   const HANDLE handles[] = { m_displayModeStop, m_displayModeWake };
++  uint32_t slot = 0;
+   uint64_t serial = 0;
+   unsigned int attempts = 0;
+   bool applied = false;
+@@ -671,22 +852,30 @@ void CPipeClient::DisplayModeThread()
+ 
+     LGPipeMsg msg = {};
+     {
++      // Finish the slot in progress, then move on to the next pending one.
+       CSRWSharedLock lock(m_displayModeLock);
+-      if (!m_hasDisplayMode)
++      if (!m_hasDisplayMode[slot])
+       {
+         attempts     = 0;
+         applied      = false;
+         retryPending = false;
+-        continue;
++
++        uint32_t next = 0;
++        while (next < LGPipeMsg::MAX_SLOTS && !m_hasDisplayMode[next])
++          ++next;
++        if (next == LGPipeMsg::MAX_SLOTS)
++          continue;
++        slot   = next;
++        serial = 0;
+       }
+ 
+-      if (serial != m_displayModeSerial)
++      if (serial != m_displayModeSerial[slot])
+       {
+-        serial   = m_displayModeSerial;
++        serial   = m_displayModeSerial[slot];
+         attempts = 0;
+         applied  = false;
+       }
+-      msg = m_displayMode;
++      msg = m_displayMode[slot];
+     }
+ 
+     if (!applied)
+@@ -702,18 +891,21 @@ void CPipeClient::DisplayModeThread()
+         }
+ 
+         CSRWExclusiveLock lock(m_displayModeLock);
+-        if (serial == m_displayModeSerial)
++        if (serial == m_displayModeSerial[slot])
+         {
+-          DEBUG_ERROR("Failed to apply Looking Glass display mode %ux%u@%u (%ld)",
++          DEBUG_ERROR("Failed to apply Looking Glass display mode %ux%u@%u "
++            "to monitor %u (%ld)",
+             msg.displayMode.width,
+             msg.displayMode.height,
+             DisplayModeRefresh(msg),
++            slot,
+             result);
+-          m_hasDisplayMode = false;
++          m_hasDisplayMode[slot] = false;
+         }
+         attempts     = 0;
+         applied      = false;
+-        retryPending = false;
++        // Look for another monitor's pending mode.
++        retryPending = true;
+         continue;
+       }
+ 
+@@ -728,11 +920,11 @@ void CPipeClient::DisplayModeThread()
+     if (EnsureOnlyDisplay())
+     {
+       CSRWExclusiveLock lock(m_displayModeLock);
+-      if (serial == m_displayModeSerial)
+-        m_hasDisplayMode = false;
++      if (serial == m_displayModeSerial[slot])
++        m_hasDisplayMode[slot] = false;
+       attempts     = 0;
+       applied      = false;
+-      retryPending = false;
++      retryPending = true;
+       continue;
+     }
+ 
+@@ -744,7 +936,7 @@ void CPipeClient::DisplayModeThread()
+     }
+ 
+     CSRWExclusiveLock lock(m_displayModeLock);
+-    if (serial == m_displayModeSerial)
++    if (serial == m_displayModeSerial[slot])
+     {
+       DEBUG_ERROR(
+         "Failed to enforce the Looking Glass-only topology after applying "
+@@ -752,11 +944,11 @@ void CPipeClient::DisplayModeThread()
+         msg.displayMode.width,
+         msg.displayMode.height,
+         DisplayModeRefresh(msg));
+-      m_hasDisplayMode = false;
++      m_hasDisplayMode[slot] = false;
+     }
+     attempts     = 0;
+     applied      = false;
+-    retryPending = false;
++    retryPending = true;
+   }
+ }
+ 
+@@ -810,6 +1002,8 @@ void CPipeClient::OnPipeConnected()
+ 
+   if (hasStatus)
+     WriteMsg(status);
++
++  PublishLayout(true);
+ }
+ 
+ void CPipeClient::OnPipeDisconnected()
+@@ -1118,8 +1312,92 @@ uint32_t CPipeClient::RestoreLGTopologyLocked(bool logResult)
+ 
+ bool CPipeClient::EnsureOnlyDisplay()
+ {
+-  CSRWExclusiveLock lock(m_displayLock);
+-  return EnsureOnlyDisplayLocked();
++  bool result;
++  {
++    CSRWExclusiveLock lock(m_displayLock);
++    result = EnsureOnlyDisplayLocked();
++  }
++  PublishLayout();
++  return result;
++}
++
++void CPipeClient::PublishLayout(bool force)
++{
++  std::vector<LGLayoutMonitor> monitors;
++  RECT desktop;
++  if (!QueryLGLayout(monitors, desktop))
++    return;
++
++  // Publishers are serialized; m_layoutLock only guards the cached layout
++  // so that no lock is held across pipe writes.
++  CSRWExclusiveLock publishLock(m_layoutPublishLock);
++  bool changed;
++  {
++    CSRWExclusiveLock lock(m_layoutLock);
++    changed = !SameLayout(monitors, desktop, m_layout, m_layoutDesktop);
++    if (!changed && !force)
++      return;
++    m_layout        = monitors;
++    m_layoutDesktop = desktop;
++  }
++
++  // The desktop rectangle comes first and resets the IDD's slot table.
++  LGPipeMsg msg = {};
++  msg.size                 = sizeof(msg);
++  msg.type                 = LGPipeMsg::DISPLAY_LAYOUT;
++  msg.displayLayout.slot   = LGPipeMsg::LAYOUT_DESKTOP;
++  msg.displayLayout.x      = desktop.left;
++  msg.displayLayout.y      = desktop.top;
++  msg.displayLayout.width  = desktop.right  - desktop.left;
++  msg.displayLayout.height = desktop.bottom - desktop.top;
++  WriteMsg(msg);
++
++  std::vector<std::wstring> entries;
++  for (const LGLayoutMonitor& monitor : monitors)
++  {
++    if (monitor.slot == LGLayoutMonitor::UNKNOWN_SLOT)
++    {
++      if (changed)
++        DEBUG_WARN("Could not identify the monitor slot of %ls",
++          monitor.device.c_str());
++      continue;
++    }
++
++    msg.displayLayout.slot   = monitor.slot;
++    msg.displayLayout.x      = monitor.rect.left;
++    msg.displayLayout.y      = monitor.rect.top;
++    msg.displayLayout.width  = monitor.rect.right  - monitor.rect.left;
++    msg.displayLayout.height = monitor.rect.bottom - monitor.rect.top;
++    WriteMsg(msg);
++
++    wchar_t entry[128];
++    _snwprintf_s(entry, _countof(entry), _TRUNCATE,
++      L"slot=%u;device=%ls;x=%ld;y=%ld;w=%ld;h=%ld",
++      monitor.slot, monitor.device.c_str(),
++      monitor.rect.left, monitor.rect.top,
++      monitor.rect.right  - monitor.rect.left,
++      monitor.rect.bottom - monitor.rect.top);
++    entries.push_back(entry);
++  }
++
++  // A separate launcher reads MonitorLayout to place windows on monitor N.
++  if (m_layoutRegistryWritten && entries == m_layoutRegistry)
++    return;
++
++  CRegistrySettings settings;
++  LSTATUS error = settings.open(true);
++  if (error == ERROR_SUCCESS)
++    error = settings.setMonitorLayout(entries);
++  if (error != ERROR_SUCCESS)
++  {
++    if (!m_layoutRegistryFailed)
++      DEBUG_ERROR_HR(error, "Failed to write MonitorLayout");
++    m_layoutRegistryFailed = true;
++    return;
++  }
++
++  m_layoutRegistry        = entries;
++  m_layoutRegistryWritten = true;
+ }
+ 
+ bool CPipeClient::OnPipeMessage(const void * message, size_t size)
+@@ -1341,8 +1619,28 @@ void CPipeClient::ResetClipboardSetupLocked()
+ 
+ void CPipeClient::HandleSetCursorPos(const LGPipeMsg& msg)
+ {
++  // The position is relative to the slot's monitor. With a single LG
++  // display, slot 0 keeps the upstream origin of 0,0.
++  LONG x = msg.curorPos.x;
++  LONG y = msg.curorPos.y;
++  bool found = false;
++  {
++    CSRWSharedLock lock(m_layoutLock);
++    if (m_layout.size() > 1 || msg.curorPos.slot)
++      for (const LGLayoutMonitor& monitor : m_layout)
++        if (monitor.slot == msg.curorPos.slot)
++        {
++          x    += monitor.rect.left;
++          y    += monitor.rect.top;
++          found = true;
++          break;
++        }
++  }
++  if (!found && msg.curorPos.slot)
++    return;
++
+   SetActiveDesktop();
+-  SetCursorPos(msg.curorPos.x, msg.curorPos.y);
++  SetCursorPos(x, y);
+ }
+ 
+ void CPipeClient::HandleSetDisplayMode(const LGPipeMsg& msg)
+@@ -1350,11 +1648,15 @@ void CPipeClient::HandleSetDisplayMode(const LGPipeMsg& msg)
+   // The IDD reaches swap-chain readiness while the replugged monitor can
+   // still be settling. Latch the latest request and retry until Windows
+   // accepts it; after acceptance, retry only topology enforcement.
++  const uint32_t slot = msg.displayMode.slot;
++  if (slot >= LGPipeMsg::MAX_SLOTS)
++    return;
++
+   {
+     CSRWExclusiveLock lock(m_displayModeLock);
+-    m_displayMode       = msg;
+-    ++m_displayModeSerial;
+-    m_hasDisplayMode    = true;
++    m_displayMode[slot] = msg;
++    ++m_displayModeSerial[slot];
++    m_hasDisplayMode[slot] = true;
+   }
+ 
+   SetEvent(m_displayModeWake);
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index afe18a31..9405a875 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -22,12 +22,24 @@
+ 
+ #include <windows.h>
+ #include <stdint.h>
++#include <string>
++#include <vector>
+ 
+ #include "CPipeEndpoint.h"
+ #include "CClipboardChannel.h"
+ #include "CSRWLock.h"
+ #include "PipeMsg.h"
+ 
++// An active Looking Glass display and the IDD monitor (slot) it shows.
++struct LGLayoutMonitor
++{
++  static const uint32_t UNKNOWN_SLOT = UINT32_MAX;
++
++  uint32_t     slot;   // UNKNOWN_SLOT if its EDID could not be matched
++  RECT         rect;   // desktop pixels
++  std::wstring device; // GDI device name, e.g. \\.\DISPLAY2
++};
++
+ class CPipeClient : private IPipeEndpointHandler,
+   public IClipboardChannelDoorbell
+ {
+@@ -47,9 +59,19 @@ private:
+   HANDLE    m_displayModeStop   = nullptr;
+   HANDLE    m_displayModeWake   = nullptr;
+   HANDLE    m_displayModeThread = nullptr;
+-  LGPipeMsg m_displayMode       = {};
+-  uint64_t  m_displayModeSerial = 0;
+-  bool      m_hasDisplayMode    = false;
++  // Latest requested mode per monitor slot.
++  LGPipeMsg m_displayMode      [LGPipeMsg::MAX_SLOTS] = {};
++  uint64_t  m_displayModeSerial[LGPipeMsg::MAX_SLOTS] = {};
++  bool      m_hasDisplayMode   [LGPipeMsg::MAX_SLOTS] = {};
++
++  // Last layout published to the IDD and the registry (MonitorLayout).
++  CSRWLock                     m_layoutPublishLock;
++  CSRWLock                     m_layoutLock;
++  std::vector<LGLayoutMonitor> m_layout;
++  RECT                         m_layoutDesktop         = {};
++  std::vector<std::wstring>    m_layoutRegistry;
++  bool                         m_layoutRegistryWritten = false;
++  bool                         m_layoutRegistryFailed  = false;
+ 
+   bool      m_recoveryActive    = false;
+   bool      m_hasRecoveryStatus = false;
+@@ -107,6 +129,9 @@ public:
+ 
+   void ReloadSettings();
+   bool EnsureOnlyDisplay();
++  // Sends the LG monitor layout to the IDD and stores it in the registry
++  // when it changed (always resent to the IDD when force is set).
++  void PublishLayout(bool force = false);
+ };
+ 
+ extern CPipeClient g_pipe;
+diff --git a/idd/LGIddHelper/CRegistrySettings.cpp b/idd/LGIddHelper/CRegistrySettings.cpp
+index 5580698b..83fc40cf 100644
+--- a/idd/LGIddHelper/CRegistrySettings.cpp
++++ b/idd/LGIddHelper/CRegistrySettings.cpp
+@@ -159,6 +159,24 @@ LSTATUS CRegistrySettings::setModes(const std::vector<DisplayMode> &modes)
+     (DWORD)(serialized.length() + 1) * sizeof(wchar_t));
+ }
+ 
++LSTATUS CRegistrySettings::setMonitorLayout(
++  const std::vector<std::wstring> &entries)
++{
++  // An empty list still needs its terminating double NUL.
++  std::wstring serialized;
++  for (const auto &entry : entries)
++  {
++    serialized.append(entry);
++    serialized.push_back('\0');
++  }
++  if (serialized.empty())
++    serialized.push_back('\0');
++
++  return RegSetValueEx(hKey, L"MonitorLayout", 0, REG_MULTI_SZ,
++    (PBYTE)serialized.c_str(),
++    (DWORD)(serialized.length() + 1) * sizeof(wchar_t));
++}
++
+ std::wstring DisplayMode::toString()
+ {
+   std::wstring serialized;
+diff --git a/idd/LGIddHelper/CRegistrySettings.h b/idd/LGIddHelper/CRegistrySettings.h
+index 795bcfd0..6a909232 100644
+--- a/idd/LGIddHelper/CRegistrySettings.h
++++ b/idd/LGIddHelper/CRegistrySettings.h
+@@ -65,4 +65,7 @@ public:
+ 
+   std::optional<bool> getForceIndirectCopy();
+   LSTATUS setForceIndirectCopy(bool forceIndirectCopy);
++
++  // MonitorLayout (REG_MULTI_SZ), one entry per identified LG monitor.
++  LSTATUS setMonitorLayout(const std::vector<std::wstring> &entries);
+ };

@@ -1,0 +1,1061 @@
+diff --git a/client/displayservers/Wayland/gl.c b/client/displayservers/Wayland/gl.c
+index 11025c01..9c4ec4b2 100644
+--- a/client/displayservers/Wayland/gl.c
++++ b/client/displayservers/Wayland/gl.c
+@@ -27,6 +27,7 @@
+ #include <wayland-client.h>
+ 
+ #include "app.h"
++#include "common/option.h"
+ #include "common/debug.h"
+ #include "common/time.h"
+ #include "util.h"
+diff --git a/client/include/interface/transport.h b/client/include/interface/transport.h
+index ad6c8d90..1b12e5ad 100644
+--- a/client/include/interface/transport.h
++++ b/client/include/interface/transport.h
+@@ -364,6 +364,9 @@ enum
+    * there changed state: x is the kind (LG_WINDOW_MOVE, resize edge bits, or
+    * LG_WINDOW_MINIMIZE/MAXIMIZE/RESTORE), nothing else is valid */
+   LG_TRANSPORT_POINTER_MOVESIZE        = 0x20,
++  /* The app's visible frame on this monitor: x, y, width, height (0x0 =
++   * none), nothing else is valid (seamless crop) */
++  LG_TRANSPORT_POINTER_WINDOWRECT      = 0x40,
+ };
+ 
+ typedef uint32_t LG_TransportPointerFlags;
+@@ -416,6 +419,8 @@ typedef enum LG_TransportControlType
+   LG_TRANSPORT_CONTROL_WINDOW_SIZE,
+   LG_TRANSPORT_CONTROL_FRAME_SCHEDULE,
+   LG_TRANSPORT_CONTROL_WINDOW_STATE,
++  /* seamless crop: resize the app's visible frame (windowSize) */
++  LG_TRANSPORT_CONTROL_WINDOW_RESIZE,
+ }
+ LG_TransportControlType;
+ 
+diff --git a/client/renderers/EGL/egl.c b/client/renderers/EGL/egl.c
+index 9afd1dc2..b075e9f6 100644
+--- a/client/renderers/EGL/egl.c
++++ b/client/renderers/EGL/egl.c
+@@ -1435,35 +1435,41 @@ static void egl_requeueDesktopDamage(
+ 
+ inline static void renderLetterBox(struct Inst * this)
+ {
+-  bool hLB = this->destRect.x > 0;
+-  bool vLB = this->destRect.y > 0;
++  // The desktop may also start left of or above the window (win:cropToWindow
++  // shifts it), so each side is cleared only where it is uncovered.
++  const int x2 = this->destRect.x + this->destRect.w;
++  const int y2 = this->destRect.y + this->destRect.h;
++  const bool left   = this->destRect.x > 0;
++  const bool right  = x2 < this->width;
++  const bool top    = this->destRect.y > 0;
++  const bool bottom = y2 < this->height;
+ 
+-  if (hLB || vLB)
++  if (left || right || top || bottom)
+   {
+     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+     egl_stateScissor(true);
+ 
+-    if (hLB)
++    if (left)
+     {
+-      // left
+       glScissor(0, 0, this->destRect.x, this->height);
+       glClear(GL_COLOR_BUFFER_BIT);
++    }
+ 
+-      // right
+-      float x2 = this->destRect.x + this->destRect.w;
++    if (right)
++    {
+       glScissor(x2, 0, this->width - x2, this->height);
+       glClear(GL_COLOR_BUFFER_BIT);
+     }
+ 
+-    if (vLB)
++    if (top)
+     {
+-      // top
+       glScissor(0, this->height - this->destRect.y,
+           this->width, this->destRect.y);
+       glClear(GL_COLOR_BUFFER_BIT);
++    }
+ 
+-      // bottom
+-      int y2 = this->destRect.y + this->destRect.h;
++    if (bottom)
++    {
+       glScissor(0, 0, this->width, this->height - y2);
+       glClear(GL_COLOR_BUFFER_BIT);
+     }
+diff --git a/client/src/config.c b/client/src/config.c
+index 4b43029f..afde2e30 100644
+--- a/client/src/config.c
++++ b/client/src/config.c
+@@ -28,6 +28,7 @@
+ #include "common/stringutils.h"
+ 
+ #include <errno.h>
++#include <stdio.h>
+ #include <limits.h>
+ #include <pwd.h>
+ #include <string.h>
+@@ -214,6 +215,23 @@ static struct Option options[] =
+     .type           = OPTION_TYPE_BOOL,
+     .value.x_bool   = false,
+   },
++  {
++    .module         = "win",
++    .name           = "cropToWindow",
++    .description    = "Seamless app window: show only the app window the "
++      "guest reports (LG IDD with the seamless helper) and resize that app "
++      "instead of the guest's resolution",
++    .type           = OPTION_TYPE_BOOL,
++    .value.x_bool   = false,
++  },
++  {
++    .module         = "win",
++    .name           = "cropMonitor",
++    .description    = "With cropToWindow: the guest monitor's size, WIDTHxHEIGHT "
++      "(the largest app window it can hold, e.g. your largest screen)",
++    .type           = OPTION_TYPE_STRING,
++    .value.x_string = "3840x2160",
++  },
+   {
+     .module         = "win",
+     .name           = "setGuestRes",
+@@ -725,6 +743,18 @@ bool config_load(int argc, char * argv[])
+ 
+   g_params.minimizeOnFocusLoss = option_get_bool("win", "minimizeOnFocusLoss");
+   g_params.setGuestRes         = option_get_bool("win", "setGuestRes"        );
++  g_params.cropToWindow        = option_get_bool("win", "cropToWindow"       );
++  {
++    const char * size = option_get_string("win", "cropMonitor");
++    if (!size || sscanf(size, "%dx%d",
++          &g_params.cropMonitorW, &g_params.cropMonitorH) != 2 ||
++        g_params.cropMonitorW <= 0 || g_params.cropMonitorH <= 0)
++    {
++      DEBUG_WARN("win:cropMonitor must be WIDTHxHEIGHT, using 3840x2160");
++      g_params.cropMonitorW = 3840;
++      g_params.cropMonitorH = 2160;
++    }
++  }
+ 
+   if (g_params.autoResize && g_params.setGuestRes)
+   {
+diff --git a/client/src/core.c b/client/src/core.c
+index 10301fa0..117f1ad5 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -449,12 +449,87 @@ void core_onWindowSizeChanged(unsigned width, unsigned height)
+     DEBUG_WARN("Window-size control failed with status %d", status);
+ }
+ 
++// win:cropToWindow: ask the guest for an app frame of this window's size (in
++// guest pixels), unless that is what it has or was last asked for.
++static void cropRequestFrameSize(void)
++{
++  const int w = round(g_state.windowW * g_state.windowScale);
++  const int h = round(g_state.windowH * g_state.windowScale);
++  if (w <= 0 || h <= 0 || !g_state.transport.handle ||
++      (w == g_state.crop.reqW && h == g_state.crop.reqH) ||
++      (atomic_load(&g_state.crop.valid) &&
++       w == g_state.crop.w && h == g_state.crop.h))
++    return;
++
++  g_state.crop.reqW = w;
++  g_state.crop.reqH = h;
++  const LG_TransportControl control =
++  {
++    .type       = LG_TRANSPORT_CONTROL_WINDOW_RESIZE,
++    .windowSize = { .width = w, .height = h },
++  };
++  LG_TransportControlToken token;
++  const LG_TransportStatus status = g_state.transport.ops->sendControl(
++      g_state.transport.handle, &control, &token);
++  if (status != LG_TRANSPORT_OK && status != LG_TRANSPORT_UNAVAILABLE)
++    DEBUG_WARN("Window-resize control failed with status %d", status);
++}
++
++void core_handleGuestWindowRect(int x, int y, int w, int h)
++{
++  if (!g_params.cropToWindow)
++    return;
++  if (w <= 0 || h <= 0)
++  {
++    atomic_store(&g_state.crop.valid, false);
++    return;
++  }
++
++  DEBUG_INFO("Guest app window: %dx%d at %d,%d", w, h, x, y);
++  const bool sized = atomic_load(&g_state.crop.valid) &&
++    w == g_state.crop.w && h == g_state.crop.h;
++  g_state.crop.x = x;
++  g_state.crop.y = y;
++  g_state.crop.w = w;
++  g_state.crop.h = h;
++  atomic_store(&g_state.crop.valid, true);
++
++  // The app took a size nobody asked for (it resized itself, or kept to its
++  // minimum): this window follows it.
++  if (!sized && (w != g_state.crop.reqW || h != g_state.crop.reqH))
++  {
++    g_state.crop.reqW = w;
++    g_state.crop.reqH = h;
++    const double scale = g_state.windowScale > 0 ? g_state.windowScale : 1.0;
++    g_state.ds->setWindowSize(round(w / scale), round(h / scale));
++  }
++
++  core_updatePositionInfo();
++  app_invalidateWindow(true);
++}
++
+ void core_updatePositionInfo(void)
+ {
+   g_cursor.motionValid = false;
+   cancelExit("geometry");
+ 
+-  if (g_params.setGuestRes &&
++  if (g_params.cropToWindow)
++  {
++    // The guest monitor keeps its size (core_onWindowSizeChanged skips a
++    // size it has); the app's frame follows this window's.
++    LGMsg msg =
++    {
++      .type = LG_MSG_WINDOWSIZE,
++      .windowSize =
++      {
++        .width  = g_params.cropMonitorW,
++        .height = g_params.cropMonitorH
++      }
++    };
++    lgMessage_post(&msg);
++    cropRequestFrameSize();
++  }
++  else if (g_params.setGuestRes &&
+       g_state.transportFeatures & LG_TRANSPORT_FEATURE_WINDOW_SIZE)
+   {
+     LGMsg msg =
+@@ -562,7 +637,7 @@ void core_updatePositionInfo(void)
+       }
+     }
+ 
+-    if (force && g_params.forceAspect)
++    if (force && g_params.forceAspect && !g_params.cropToWindow)
+     {
+       g_state.resizeTimeout = microtime() + RESIZE_TIMEOUT;
+       g_state.resizeDone    = false;
+@@ -575,6 +650,18 @@ void core_updatePositionInfo(void)
+     g_state.dstRect.w = g_state.windowW;
+     g_state.dstRect.h = g_state.windowH;
+   }
++
++  // win:cropToWindow: the whole guest monitor at 1:1, shifted so the app's
++  // frame is at this window's top left; the rest is clipped. The pointer
++  // mapping and the cursor follow dstRect, so they need nothing else.
++  if (g_params.cropToWindow && atomic_load(&g_state.crop.valid))
++  {
++    const double scale = g_state.windowScale > 0 ? g_state.windowScale : 1.0;
++    g_state.dstRect.x = round(-g_state.crop.x / scale);
++    g_state.dstRect.y = round(-g_state.crop.y / scale);
++    g_state.dstRect.w = round(srcW / scale);
++    g_state.dstRect.h = round(srcH / scale);
++  }
+   g_state.dstRect.valid = true;
+ 
+   g_cursor.useScale = (
+diff --git a/client/src/core.h b/client/src/core.h
+index 8550b778..9ca4b156 100644
+--- a/client/src/core.h
++++ b/client/src/core.h
+@@ -46,6 +46,8 @@ void core_handleMouseAbsolute(void);
+ void core_handleGuestMoveSize(uint32_t kind);
+ // Tell the guest this window changed state (LG_WINDOW_*).
+ void core_sendWindowState(uint32_t state);
++// win:cropToWindow: the app's visible frame on the guest monitor changed.
++void core_handleGuestWindowRect(int x, int y, int w, int h);
+ void core_handleMousePosition(double x, double y);
+ void core_handleMouseGrabbed(double ex, double ey);
+ void core_handleMouseNormal(double ex, double ey);
+diff --git a/client/src/main.c b/client/src/main.c
+index e7a5a0a1..22d0af23 100644
+--- a/client/src/main.c
++++ b/client/src/main.c
+@@ -1236,6 +1236,17 @@ int main_cursorThread(void * unused)
+       continue;
+     }
+ 
++    if (pointer.flags & LG_TRANSPORT_POINTER_WINDOWRECT)
++    {
++      const int x = pointer.x, y = pointer.y;
++      const int w = pointer.width, h = pointer.height;
++      videoPayloadRelease();
++      g_state.videoOps->frame->releasePointer(
++          g_state.transport.handle, &pointer);
++      core_handleGuestWindowRect(x, y, w, h);
++      continue;
++    }
++
+     if (pointer.flags & LG_TRANSPORT_POINTER_MOVESIZE)
+     {
+       const uint32_t kind = (uint16_t)pointer.x;
+diff --git a/client/src/main.h b/client/src/main.h
+index acd0ae64..b20e4768 100644
+--- a/client/src/main.h
++++ b/client/src/main.h
+@@ -146,6 +146,16 @@ struct AppState
+   struct Border        border;
+   struct Point         srcSize;
+   LG_RendererRect      dstRect;
++
++  /* win:cropToWindow: the app's visible frame on the guest monitor (guest
++   * pixels; set by the cursor thread), and the frame size last asked for */
++  struct
++  {
++    _Atomic(bool) valid;
++    int x, y, w, h;
++    int reqW, reqH;
++  }
++  crop;
+   bool                 posInfoValid;
+   bool                 alignToGuest;
+   atomic_uint_least64_t shaderMousePosition;
+@@ -211,6 +221,10 @@ struct AppParams
+   int                  x, y;
+   unsigned int         w, h;
+   bool                 setGuestRes;
++  /* seamless app windows: show only the app's visible frame,
++   * which the guest reports; the guest monitor stays cropMonitorW x H */
++  bool                 cropToWindow;
++  int                  cropMonitorW, cropMonitorH;
+   int                  fpsMin;
+   LG_RendererRotate    winRotate;
+   bool                 clipboardToVM;
+diff --git a/client/transports/LGMP/lgmp.c b/client/transports/LGMP/lgmp.c
+index e01b8329..c6ed5339 100644
+--- a/client/transports/LGMP/lgmp.c
++++ b/client/transports/LGMP/lgmp.c
+@@ -49,6 +49,21 @@
+ #define CURSOR_FLAG_MOVESIZE 32
+ #endif
+ 
++// The app's visible frame on this monitor (KVMFRCursor x, y, width, height).
++#ifndef CURSOR_FLAG_WINDOWRECT
++#define CURSOR_FLAG_WINDOWRECT 64
++#endif
++
++// Client to host: resize the app's visible frame (seamless crop).
++#define KVMFR_MESSAGE_WINDOWRESIZE 0x101
++typedef struct KVMFRWindowResize
++{
++  KVMFRMessage msg;
++  uint32_t     w;
++  uint32_t     h;
++}
++KVMFRWindowResize;
++
+ // Client to host: this window changed state (LG_WINDOW_*), same ponytail.
+ #define KVMFR_MESSAGE_WINDOWSTATE 0x100
+ typedef struct KVMFRWindowState
+@@ -2497,6 +2512,8 @@ static LG_TransportStatus lgmp_nextPointer(LG_Transport * this,
+     result->flags |= LG_TRANSPORT_POINTER_VISIBLE_VALID;
+   if (pointerFlags & CURSOR_FLAG_MOVESIZE)
+     result->flags |= LG_TRANSPORT_POINTER_MOVESIZE;
++  if (pointerFlags & CURSOR_FLAG_WINDOWRECT)
++    result->flags |= LG_TRANSPORT_POINTER_WINDOWRECT;
+   result->x             = cursor->x;
+   result->y             = cursor->y;
+   result->type          = cursor->type;
+@@ -2553,6 +2570,17 @@ static LG_TransportStatus lgmp_sendControl(LG_Transport * this,
+       size = sizeof(message);
+       break;
+     }
++    case LG_TRANSPORT_CONTROL_WINDOW_RESIZE:
++    {
++      const KVMFRWindowResize message = {
++        .msg.type = KVMFR_MESSAGE_WINDOWRESIZE,
++        .w        = control->windowSize.width,
++        .h        = control->windowSize.height,
++      };
++      memcpy(buffer, &message, sizeof(message));
++      size = sizeof(message);
++      break;
++    }
+     case LG_TRANSPORT_CONTROL_WINDOW_STATE:
+     {
+       const KVMFRWindowState message = {
+diff --git a/idd/LGCommon/PipeMsg.h b/idd/LGCommon/PipeMsg.h
+index 7c559b12..41112bc3 100644
+--- a/idd/LGCommon/PipeMsg.h
++++ b/idd/LGCommon/PipeMsg.h
+@@ -47,14 +47,16 @@ struct LGPipeMsg
+     HELLO,
+     DISPLAY_LAYOUT,
+     WINDOW_MOVESIZE,
+-    WINDOW_STATE
++    WINDOW_STATE,
++    WINDOW_RECT,
++    WINDOW_RESIZE
+   }
+   type;
+ 
+   enum : uint32_t
+   {
+     RECOVERY_ACTIVE  = 0x1U,
+-    PROTOCOL_VERSION = 6U,
++    PROTOCOL_VERSION = 7U,
+     // Virtual monitors (slots) of the IDD; slot N is IDD connector N.
+     MAX_SLOTS        = 4U,
+     // DISPLAY_LAYOUT slot value carrying the virtual desktop rectangle.
+@@ -149,6 +151,10 @@ struct LGPipeMsg
+ 
+     // Helper to IDD: LAYOUT_DESKTOP first (resets every slot), then one
+     // message per active LG monitor, all in desktop pixels.
++    // Also WINDOW_RECT, helper to IDD: the visible frame of the app on monitor
++    // slot, relative to the monitor (0x0: none), for clients that crop to it;
++    // and WINDOW_RESIZE, IDD to helper: the client asks for that frame size
++    // (width, height; x and y unused).
+     struct
+     {
+       uint32_t slot;
+diff --git a/idd/LGIdd/display/CDeviceContext.cpp b/idd/LGIdd/display/CDeviceContext.cpp
+index 68ee0077..91987fd1 100644
+--- a/idd/LGIdd/display/CDeviceContext.cpp
++++ b/idd/LGIdd/display/CDeviceContext.cpp
+@@ -82,6 +82,14 @@ InteractionResult CDeviceContext::CSlotActions::OnSetWindowState(
+   return InteractionResult::ACCEPTED;
+ }
+ 
++InteractionResult CDeviceContext::CSlotActions::OnSetWindowFrameSize(
++  const SourceKey& source, uint32_t width, uint32_t height)
++{
++  UNREFERENCED_PARAMETER(source);
++  g_pipe.SetWindowFrameSize(m_slot, width, height);
++  return InteractionResult::ACCEPTED;
++}
++
+ UINT CDeviceContext::GetSlotFromEdid(const void * edid, UINT size) const
+ {
+   // Bytes 12-15 of the base block hold the serial number, slot + 1.
+diff --git a/idd/LGIdd/display/CDeviceContext.h b/idd/LGIdd/display/CDeviceContext.h
+index 9ef1c55d..e382bbe0 100644
+--- a/idd/LGIdd/display/CDeviceContext.h
++++ b/idd/LGIdd/display/CDeviceContext.h
+@@ -71,6 +71,8 @@ private:
+       uint32_t width, uint32_t height) override;
+     InteractionResult OnSetWindowState(const SourceKey& source,
+       uint32_t state) override;
++    InteractionResult OnSetWindowFrameSize(const SourceKey& source,
++      uint32_t width, uint32_t height) override;
+     bool OnRecoveryAction(const RecoveryAction&) override { return false; }
+   };
+ 
+@@ -168,6 +170,13 @@ public:
+       m_slots[slot].transport->Control().SendMoveSize(kind);
+   }
+ 
++  void SendWindowRect(UINT slot, int32_t x, int32_t y,
++    uint32_t width, uint32_t height)
++  {
++    if (slot < m_slotCount && m_slots[slot].transport)
++      m_slots[slot].transport->Control().SendWindowRect(x, y, width, height);
++  }
++
+   CDisplayConfiguration& GetDisplayConfiguration(UINT slot)
+   {
+     return m_slots[slot < m_slotCount ? slot : 0].display;
+diff --git a/idd/LGIdd/ipc/CPipeServer.cpp b/idd/LGIdd/ipc/CPipeServer.cpp
+index eb522277..b9975249 100644
+--- a/idd/LGIdd/ipc/CPipeServer.cpp
++++ b/idd/LGIdd/ipc/CPipeServer.cpp
+@@ -479,6 +479,10 @@ bool CPipeServer::OnPipeMessage(const void * message, size_t size)
+       HandleWindowMoveSize(msg);
+       return true;
+ 
++    case LGPipeMsg::WINDOW_RECT:
++      HandleWindowRect(msg);
++      return true;
++
+     default:
+       DEBUG_ERROR("Unknown message type %d", msg.type);
+       return false;
+@@ -571,6 +575,15 @@ void CPipeServer::HandleWindowMoveSize(const LGPipeMsg & msg)
+       msg.windowMoveSize.slot, msg.windowMoveSize.kind);
+ }
+ 
++void CPipeServer::HandleWindowRect(const LGPipeMsg & msg)
++{
++  const auto & rect = msg.displayLayout;
++  CSRWSharedLock lock(m_deviceContextLock);
++  if (m_deviceContext && rect.width >= 0 && rect.height >= 0)
++    m_deviceContext->SendWindowRect(rect.slot, rect.x, rect.y,
++      static_cast<uint32_t>(rect.width), static_cast<uint32_t>(rect.height));
++}
++
+ static uint16_t MapPointerAxis(
+   uint16_t value, int64_t offset, int64_t size, int64_t total)
+ {
+@@ -742,6 +755,18 @@ void CPipeServer::SetWindowState(uint32_t slot, uint32_t state)
+   WriteMsg(msg);
+ }
+ 
++void CPipeServer::SetWindowFrameSize(uint32_t slot,
++  uint32_t width, uint32_t height)
++{
++  LGPipeMsg msg = {};
++  msg.size                 = sizeof(msg);
++  msg.type                 = LGPipeMsg::WINDOW_RESIZE;
++  msg.displayLayout.slot   = slot;
++  msg.displayLayout.width  = static_cast<int32_t>(width);
++  msg.displayLayout.height = static_cast<int32_t>(height);
++  WriteMsg(msg);
++}
++
+ void CPipeServer::SetGPUStatus(bool software)
+ {
+   LGPipeMsg msg = {};
+diff --git a/idd/LGIdd/ipc/CPipeServer.h b/idd/LGIdd/ipc/CPipeServer.h
+index 0b9179b2..6108761b 100644
+--- a/idd/LGIdd/ipc/CPipeServer.h
++++ b/idd/LGIdd/ipc/CPipeServer.h
+@@ -117,6 +117,7 @@ class CPipeServer : private IPipeEndpointHandler,
+     void HandleReloadSettings();
+     void HandleDisplayLayout(const LGPipeMsg & msg);
+     void HandleWindowMoveSize(const LGPipeMsg & msg);
++    void HandleWindowRect(const LGPipeMsg & msg);
+     void HandleRecovery(const LGPipeMsg & msg);
+     bool ClearClipboardAuthorityInternal(
+       WDFFILEOBJECT owner, bool closing);
+@@ -147,6 +148,7 @@ class CPipeServer : private IPipeEndpointHandler,
+ 
+     bool SetCursorPos(uint32_t slot, int32_t x, int32_t y);
+     void SetWindowState(uint32_t slot, uint32_t state);
++    void SetWindowFrameSize(uint32_t slot, uint32_t width, uint32_t height);
+     void SetDisplayMode(uint32_t slot,
+       uint32_t width, uint32_t height, uint32_t refresh100uHz);
+     // Maps absolute pointer coordinates (0..32767) relative to a monitor
+diff --git a/idd/LGIdd/transport/CControlHub.cpp b/idd/LGIdd/transport/CControlHub.cpp
+index a22b00b0..1b8b70e8 100644
+--- a/idd/LGIdd/transport/CControlHub.cpp
++++ b/idd/LGIdd/transport/CControlHub.cpp
+@@ -153,6 +153,7 @@ bool CControlHub::Add(
+     selected->deliveredPosition  = 0;
+     selected->deliveredShape     = 0;
+     selected->deliveredTransform = 0;
++    selected->deliveredWindowRect = 0;
+     {
+       CSRWSharedLock stateLock(m_stateLock);
+       selected->deliveredMoveSize = m_state.moveSizeRevision;
+@@ -284,6 +285,7 @@ void CControlHub::OnControlReplay(const ControlToken& token)
+     sink.deliveredPosition  = 0;
+     sink.deliveredShape     = 0;
+     sink.deliveredTransform = 0;
++    sink.deliveredWindowRect = 0;
+     sink.replaySerial       = Seq::Next(sink.replaySerial);
+     memset(sink.retryAt, 0, sizeof(sink.retryAt));
+     SetEvent(sink.wake);
+@@ -306,6 +308,8 @@ bool CControlHub::BeginWork(Sink& sink, Work& work, DWORD& wait)
+     state.transformRevision = m_state.transformRevision;
+     state.moveSizeKind      = m_state.moveSizeKind;
+     state.moveSizeRevision  = m_state.moveSizeRevision;
++    state.windowRect         = m_state.windowRect;
++    state.windowRectRevision = m_state.windowRectRevision;
+   }
+ 
+   CSRWExclusiveLock lock(sink.lock);
+@@ -321,6 +325,7 @@ bool CControlHub::BeginWork(Sink& sink, Work& work, DWORD& wait)
+     state.shapeRevision != sink.deliveredShape,
+     state.transformRevision != sink.deliveredTransform,
+     state.moveSizeRevision != sink.deliveredMoveSize,
++    state.windowRectRevision != sink.deliveredWindowRect,
+   };
+ 
+   unsigned selected = static_cast<unsigned>(WorkType::COUNT);
+@@ -361,12 +366,15 @@ bool CControlHub::BeginWork(Sink& sink, Work& work, DWORD& wait)
+   work.transformRevision  = state.transformRevision;
+   work.moveSizeKind       = state.moveSizeKind;
+   work.moveSizeRevision   = state.moveSizeRevision;
++  work.windowRect         = state.windowRect;
++  work.windowRectRevision = state.windowRectRevision;
+   work.bindingSerial      = sink.bindingSerial;
+   work.replaySerial       = sink.replaySerial;
+ 
+   if (work.type == WorkType::TRANSFORM)
+     work.transform = std::move(state.transform);
+-  else if (work.type == WorkType::MOVESIZE)
++  else if (work.type == WorkType::MOVESIZE ||
++           work.type == WorkType::WINDOWRECT)
+     ;
+   else
+   {
+@@ -443,6 +451,10 @@ bool CControlHub::CompleteWork(
+         sink.deliveredMoveSize = work.moveSizeRevision;
+         break;
+ 
++      case WorkType::WINDOWRECT:
++        sink.deliveredWindowRect = work.windowRectRevision;
++        break;
++
+       case WorkType::COUNT:
+         break;
+     }
+@@ -473,6 +485,11 @@ void CControlHub::Worker(Sink& sink)
+       result = work.target->SetColorTransform(std::move(work.transform));
+     else if (work.type == WorkType::MOVESIZE)
+       result = work.target->SendMoveSize(work.moveSizeKind);
++    else if (work.type == WorkType::WINDOWRECT)
++      result = work.target->SendWindowRect(
++        work.windowRect.left, work.windowRect.top,
++        work.windowRect.right  - work.windowRect.left,
++        work.windowRect.bottom - work.windowRect.top);
+     else
+       result = work.target->SendCursor(work.cursor,
+         !work.cursorData || work.cursorData->empty() ? nullptr :
+@@ -578,6 +595,18 @@ void CControlHub::SendMoveSize(uint32_t kind)
+   WakeAll(WorkType::MOVESIZE);
+ }
+ 
++void CControlHub::SendWindowRect(int32_t x, int32_t y,
++  uint32_t width, uint32_t height)
++{
++  {
++    CSRWExclusiveLock lock(m_stateLock);
++    m_state.windowRect = { x, y,
++      x + static_cast<LONG>(width), y + static_cast<LONG>(height) };
++    m_state.windowRectRevision = Seq::Next(m_state.windowRectRevision);
++  }
++  WakeAll(WorkType::WINDOWRECT);
++}
++
+ std::shared_ptr<const D12ColorTransform>
+ CControlHub::GetColorTransform() const
+ {
+diff --git a/idd/LGIdd/transport/CControlHub.h b/idd/LGIdd/transport/CControlHub.h
+index 274b8720..6de16204 100644
+--- a/idd/LGIdd/transport/CControlHub.h
++++ b/idd/LGIdd/transport/CControlHub.h
+@@ -42,6 +42,7 @@ private:
+     SHAPE,
+     TRANSFORM,
+     MOVESIZE,
++    WINDOWRECT,
+     COUNT,
+   };
+ 
+@@ -58,6 +59,9 @@ private:
+     // happened.
+     uint32_t                 moveSizeKind      = 0;
+     uint64_t                 moveSizeRevision  = 0;
++    // A state: every sink gets the latest.
++    RECT                     windowRect        = {};
++    uint64_t                 windowRectRevision = 0;
+   };
+ 
+   struct Work
+@@ -73,6 +77,8 @@ private:
+     uint64_t transformRevision = 0;
+     uint32_t moveSizeKind      = 0;
+     uint64_t moveSizeRevision  = 0;
++    RECT     windowRect        = {};
++    uint64_t windowRectRevision = 0;
+     uint64_t bindingSerial     = 0;
+     uint64_t replaySerial      = 0;
+   };
+@@ -92,6 +98,7 @@ private:
+     uint64_t       deliveredShape     = 0;
+     uint64_t       deliveredTransform = 0;
+     uint64_t       deliveredMoveSize  = 0;
++    uint64_t       deliveredWindowRect = 0;
+     uint64_t       retryAt[static_cast<unsigned>(WorkType::COUNT)] = {};
+     unsigned       nextWork = 0;
+     uint64_t       bindingSerial = 0;
+@@ -139,4 +146,6 @@ public:
+   std::shared_ptr<const D12ColorTransform>
+     GetColorTransform() const override;
+   void SendMoveSize(uint32_t kind) override;
++  void SendWindowRect(int32_t x, int32_t y,
++    uint32_t width, uint32_t height) override;
+ };
+diff --git a/idd/LGIdd/transport/CTransportManager.cpp b/idd/LGIdd/transport/CTransportManager.cpp
+index e98b4a66..4a3b2e3f 100644
+--- a/idd/LGIdd/transport/CTransportManager.cpp
++++ b/idd/LGIdd/transport/CTransportManager.cpp
+@@ -106,6 +106,14 @@ public:
+     return m_actions.OnSetWindowState(Stamp(source), state);
+   }
+ 
++  InteractionResult OnSetWindowFrameSize(const SourceKey& source,
++    uint32_t width, uint32_t height) override
++  {
++    if (!m_interactions)
++      return InteractionResult::UNAVAILABLE;
++    return m_actions.OnSetWindowFrameSize(Stamp(source), width, height);
++  }
++
+   RecoveryAdmission OnRecoveryRequest(const SourceKey& source,
+     uint64_t session, uint32_t serial, bool active) override
+   {
+diff --git a/idd/LGIdd/transport/IControlSink.h b/idd/LGIdd/transport/IControlSink.h
+index e59df47b..b103d01d 100644
+--- a/idd/LGIdd/transport/IControlSink.h
++++ b/idd/LGIdd/transport/IControlSink.h
+@@ -74,4 +74,11 @@ public:
+     (void)kind;
+     return ControlResult::APPLIED;
+   }
++  // The visible frame of the app on this monitor (seamless crop).
++  virtual ControlResult SendWindowRect(int32_t x, int32_t y,
++    uint32_t width, uint32_t height)
++  {
++    (void)x; (void)y; (void)width; (void)height;
++    return ControlResult::APPLIED;
++  }
+ };
+diff --git a/idd/LGIdd/transport/IControlTransport.h b/idd/LGIdd/transport/IControlTransport.h
+index e6c135a8..75033f45 100644
+--- a/idd/LGIdd/transport/IControlTransport.h
++++ b/idd/LGIdd/transport/IControlTransport.h
+@@ -40,4 +40,6 @@ public:
+   virtual std::shared_ptr<const D12ColorTransform>
+     GetColorTransform() const = 0;
+   virtual void SendMoveSize(uint32_t kind) = 0;
++  virtual void SendWindowRect(int32_t x, int32_t y,
++    uint32_t width, uint32_t height) = 0;
+ };
+diff --git a/idd/LGIdd/transport/ITransport.h b/idd/LGIdd/transport/ITransport.h
+index d08f4403..993a4681 100644
+--- a/idd/LGIdd/transport/ITransport.h
++++ b/idd/LGIdd/transport/ITransport.h
+@@ -106,6 +106,13 @@ public:
+     (void)source; (void)state;
+     return InteractionResult::UNAVAILABLE;
+   }
++  // A cropping client asks for the app's visible frame size.
++  virtual InteractionResult OnSetWindowFrameSize(
++    const SourceKey& source, uint32_t width, uint32_t height)
++  {
++    (void)source; (void)width; (void)height;
++    return InteractionResult::UNAVAILABLE;
++  }
+   virtual RecoveryAdmission OnRecoveryRequest(const SourceKey& source,
+     uint64_t session, uint32_t serial, bool active) = 0;
+ };
+@@ -128,6 +135,12 @@ public:
+     (void)source; (void)state;
+     return InteractionResult::UNAVAILABLE;
+   }
++  virtual InteractionResult OnSetWindowFrameSize(
++    const SourceKey& source, uint32_t width, uint32_t height)
++  {
++    (void)source; (void)width; (void)height;
++    return InteractionResult::UNAVAILABLE;
++  }
+   virtual bool OnRecoveryAction(const RecoveryAction& action) = 0;
+ };
+ 
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPControl.cpp b/idd/LGIdd/transport/lgmp/CLGMPControl.cpp
+index d7b32556..4afd7376 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPControl.cpp
++++ b/idd/LGIdd/transport/lgmp/CLGMPControl.cpp
+@@ -35,6 +35,11 @@
+ #ifndef CURSOR_FLAG_MOVESIZE
+ #define CURSOR_FLAG_MOVESIZE 32
+ #endif
++// Pointer message flag: the visible frame of the app on this monitor
++// (KVMFRCursor x, y, width, height; 0x0 = none), for clients that crop to it.
++#ifndef CURSOR_FLAG_WINDOWRECT
++#define CURSOR_FLAG_WINDOWRECT 64
++#endif
+ 
+ static const uint32_t MAX_POINTER_SIZE =
+   (uint32_t)(sizeof(KVMFRCursor) + (512 * 512 * 4));
+@@ -308,6 +313,39 @@ ControlResult CLGMPControl::SendMoveSize(uint32_t kind)
+   return ControlResult::FAILED;
+ }
+ 
++ControlResult CLGMPControl::SendWindowRect(int32_t x, int32_t y,
++  uint32_t width, uint32_t height)
++{
++  if (!m_pointerQueue)
++    return ControlResult::FAILED;
++
++  int * index = &m_pointerMemoryIndex;
++  PLGMPMemory mem = FindAvailable(m_pointerMemory, LGMP_Q_POINTER_LEN, *index);
++  if (!mem)
++    return ControlResult::RETRY;
++
++  KVMFRCursor * cursor = (KVMFRCursor *)lgmpHostMemPtr(mem);
++  memset(cursor, 0, sizeof(*cursor));
++  cursor->x      = (int16_t)x;
++  cursor->y      = (int16_t)y;
++  cursor->width  = width;
++  cursor->height = height;
++
++  const LGMP_STATUS status =
++    lgmpHostQueuePost(m_pointerQueue, CURSOR_FLAG_WINDOWRECT, mem);
++  if (status == LGMP_OK)
++  {
++    *index = (*index + 1) % LGMP_Q_POINTER_LEN;
++    return ControlResult::APPLIED;
++  }
++  if (status == LGMP_ERR_QUEUE_FULL)
++    return ControlResult::RETRY;
++
++  DEBUG_ERROR("lgmpHostQueuePost Failed (WindowRect): %s",
++    lgmpStatusString(status));
++  return ControlResult::FAILED;
++}
++
+ ControlResult CLGMPControl::SetColorTransform(
+   std::shared_ptr<const D12ColorTransform> transform)
+ {
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPControl.h b/idd/LGIdd/transport/lgmp/CLGMPControl.h
+index 5976d674..a5301af5 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPControl.h
++++ b/idd/LGIdd/transport/lgmp/CLGMPControl.h
+@@ -82,6 +82,8 @@ public:
+   ControlResult SendCursor(const IDARG_OUT_QUERY_HWCURSOR& info,
+     const BYTE * data, size_t size, UINT sdrWhiteLevel) override;
+   ControlResult SendMoveSize(uint32_t kind) override;
++  ControlResult SendWindowRect(int32_t x, int32_t y,
++    uint32_t width, uint32_t height) override;
+   ControlResult SetColorTransform(
+     std::shared_ptr<const D12ColorTransform> transform) override;
+ };
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+index 02ea354e..39ab181e 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
++++ b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+@@ -32,6 +32,15 @@
+ // defined here and in the client's LGMP transport rather than in the
+ // LGProtocol submodule's KVMFR.h, to keep the patch out of the submodule.
+ #define KVMFR_MESSAGE_WINDOWSTATE 0x100
++// Client to host: a cropping client asks for the app's visible frame size.
++#define KVMFR_MESSAGE_WINDOWRESIZE 0x101
++typedef struct KVMFRWindowResize
++{
++  KVMFRMessage msg;
++  uint32_t     w;
++  uint32_t     h;
++}
++KVMFRWindowResize;
+ typedef struct KVMFRWindowState
+ {
+   KVMFRMessage msg;
+@@ -222,6 +231,21 @@ ITransport::ProcessResult CLGMPTransport::Process(ITransportEvents& events)
+         break;
+       }
+ 
++      case KVMFR_MESSAGE_WINDOWRESIZE:
++      {
++        if (size == sizeof(KVMFRWindowResize))
++        {
++          SourceKey source;
++          source.client = sourceClientID;
++          const KVMFRWindowResize * resize =
++            reinterpret_cast<const KVMFRWindowResize *>(msg);
++          events.OnSetWindowFrameSize(source, resize->w, resize->h);
++        }
++        else
++          DEBUG_WARN("Ignoring invalid KVMFR window resize");
++        break;
++      }
++
+       case KVMFR_MESSAGE_WINDOWSIZE:
+       {
+         if (size == sizeof(KVMFRWindowSize))
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index fd2b203c..63c7f8d3 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -1458,13 +1458,15 @@ void CPipeClient::PollAppWindows()
+     if (top != hwnd)
+     {
+       // A new window there: its state is where we start, not news.
+-      hwnd = top;
++      TrackAppWindowLocked(slot, top);
+       m_appWindowState[slot] = hwnd && IsZoomed(hwnd) ?
+         LGPipeMsg::WINDOW_MAXIMIZE : LGPipeMsg::WINDOW_RESTORE;
++      ReportWindowRectLocked(slot);
+       continue;
+     }
+     if (!hwnd)
+       continue;
++    ReportWindowRectLocked(slot);  // catches anything the hook missed
+ 
+     const uint32_t state =
+       IsIconic(hwnd) ? LGPipeMsg::WINDOW_MINIMIZE :
+@@ -1486,6 +1488,122 @@ void CPipeClient::PollAppWindows()
+   }
+ }
+ 
++// Follow a new app window on a monitor: hook its process's location changes
++// (out of context, on this thread's loop: call from the main thread).
++void CPipeClient::TrackAppWindowLocked(uint32_t slot, HWND hwnd)
++{
++  m_appWindow[slot] = hwnd;
++  if (m_appWindowHook[slot])
++  {
++    UnhookWinEvent(m_appWindowHook[slot]);
++    m_appWindowHook[slot] = nullptr;
++  }
++  DWORD pid = 0;
++  if (hwnd && GetWindowThreadProcessId(hwnd, &pid) && pid)
++    m_appWindowHook[slot] = SetWinEventHook(
++      EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
++      [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD)
++      {
++        if (idObject == OBJID_WINDOW && hwnd)
++          g_pipe.OnAppWindowLocation(hwnd);
++      },
++      pid, 0, WINEVENT_OUTOFCONTEXT);
++}
++
++void CPipeClient::OnAppWindowLocation(HWND hwnd)
++{
++  CSRWExclusiveLock lock(m_appWindowLock);
++  for (uint32_t slot = 1; slot < LGPipeMsg::MAX_SLOTS; ++slot)
++    if (m_appWindow[slot] == hwnd)
++      ReportWindowRectLocked(slot);
++}
++
++// The app's visible frame (without the invisible resize borders and shadow)
++// relative to its monitor, when it changed. Minimized: unchanged.
++void CPipeClient::ReportWindowRectLocked(uint32_t slot)
++{
++  RECT rect = {};
++  const HWND hwnd = m_appWindow[slot];
++  if (hwnd && IsWindow(hwnd))
++  {
++    if (IsIconic(hwnd))
++      return;
++    RECT monitor = {};
++    bool known = false;
++    {
++      CSRWSharedLock lock(m_layoutLock);
++      for (const LGLayoutMonitor& m : m_layout)
++        if (m.slot == slot)
++        {
++          monitor = m.rect;
++          known   = true;
++        }
++    }
++    if (!known ||
++        FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
++          &rect, sizeof(rect))))
++      return;
++    OffsetRect(&rect, -monitor.left, -monitor.top);
++  }
++  if (EqualRect(&rect, &m_appWindowRect[slot]))
++    return;
++  m_appWindowRect[slot] = rect;
++
++  LGPipeMsg msg = {};
++  msg.size                 = sizeof(msg);
++  msg.type                 = LGPipeMsg::WINDOW_RECT;
++  msg.displayLayout.slot   = slot;
++  msg.displayLayout.x      = rect.left;
++  msg.displayLayout.y      = rect.top;
++  msg.displayLayout.width  = rect.right  - rect.left;
++  msg.displayLayout.height = rect.bottom - rect.top;
++  WriteMsg(msg);
++}
++
++// A cropping client asks for the app's visible frame size: resize the window
++// with its frame's top left on the monitor's, as a move would. Async,
++// so a hung app can't stall the pipe; the location hook reports the result.
++void CPipeClient::HandleWindowResize(const LGPipeMsg& msg)
++{
++  const uint32_t slot = msg.displayLayout.slot;
++  if (slot == 0 || slot >= LGPipeMsg::MAX_SLOTS ||
++      msg.displayLayout.width <= 0 || msg.displayLayout.height <= 0)
++    return;
++
++  CSRWExclusiveLock lock(m_appWindowLock);
++  const HWND hwnd = m_appWindow[slot];
++  if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) || IsZoomed(hwnd))
++    return;
++
++  RECT monitor = {};
++  bool known = false;
++  {
++    CSRWSharedLock layoutLock(m_layoutLock);
++    for (const LGLayoutMonitor& m : m_layout)
++      if (m.slot == slot)
++      {
++        monitor = m.rect;
++        known   = true;
++      }
++  }
++  RECT window, frame;
++  if (!known || !GetWindowRect(hwnd, &window) ||
++      FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
++        &frame, sizeof(frame))))
++    return;
++
++  // The invisible borders around the visible frame.
++  const LONG left   = frame.left   - window.left;
++  const LONG top    = frame.top    - window.top;
++  const LONG right  = window.right  - frame.right;
++  const LONG bottom = window.bottom - frame.bottom;
++  SetWindowPos(hwnd, nullptr,
++    monitor.left - left, monitor.top - top,
++    msg.displayLayout.width  + left + right,
++    msg.displayLayout.height + top  + bottom,
++    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
++}
++
+ void CPipeClient::HandleWindowState(const LGPipeMsg& msg)
+ {
+   const uint32_t slot = msg.windowMoveSize.slot;
+@@ -1495,7 +1613,7 @@ void CPipeClient::HandleWindowState(const LGPipeMsg& msg)
+   CSRWExclusiveLock lock(m_appWindowLock);
+   HWND hwnd = m_appWindow[slot];
+   if (!hwnd || !IsWindow(hwnd))
+-    hwnd = m_appWindow[slot] = FindAppWindow(slot);
++    hwnd = FindAppWindow(slot);  // the poll starts tracking it (and hooks it)
+   if (!hwnd)
+     return;
+ 
+@@ -1691,6 +1809,10 @@ bool CPipeClient::OnPipeMessage(const void * message, size_t size)
+       HandleWindowState(msg);
+       return true;
+ 
++    case LGPipeMsg::WINDOW_RESIZE:
++      HandleWindowResize(msg);
++      return true;
++
+     case LGPipeMsg::GPUSTATUS:
+       HandleGPUStatus(msg);
+       return true;
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index 31934786..8a14c29b 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -104,8 +104,15 @@ private:
+   CSRWLock m_appWindowLock;
+   HWND     m_appWindow     [LGPipeMsg::MAX_SLOTS] = {};
+   uint32_t m_appWindowState[LGPipeMsg::MAX_SLOTS] = {};
++  // Its visible frame as last reported (relative to the monitor), and a
++  // location hook on its process so changes are reported at once.
++  RECT          m_appWindowRect[LGPipeMsg::MAX_SLOTS] = {};
++  HWINEVENTHOOK m_appWindowHook[LGPipeMsg::MAX_SLOTS] = {};
+   HWND FindAppWindow(uint32_t slot);
+   void SendWindowEvent(uint32_t slot, uint32_t kind);
++  void ReportWindowRectLocked(uint32_t slot);
++  void TrackAppWindowLocked(uint32_t slot, HWND hwnd);
++  void HandleWindowResize(const LGPipeMsg& msg);
+   void HandleGPUStatus(const LGPipeMsg& msg);
+   void HandleResolutionRejected(const LGPipeMsg& msg);
+   void HandleSetRecovery(const LGPipeMsg& msg);
+@@ -150,6 +157,8 @@ public:
+   // Timer on the main thread: report app windows that were minimized,
+   // maximized or restored in Windows, so their clients do the same.
+   void PollAppWindows();
++  // EVENT_OBJECT_LOCATIONCHANGE of a tracked app's process (main thread).
++  void OnAppWindowLocation(HWND hwnd);
+ };
+ 
+ extern CPipeClient g_pipe;

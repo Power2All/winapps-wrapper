@@ -1,0 +1,475 @@
+diff --git a/client/displayservers/Wayland/cursor.c b/client/displayservers/Wayland/cursor.c
+index 173e38dd..4b19d98b 100644
+--- a/client/displayservers/Wayland/cursor.c
++++ b/client/displayservers/Wayland/cursor.c
+@@ -22,9 +22,12 @@
+ #include "wayland.h"
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <string.h>
+ 
+ #include <errno.h>
++#include <math.h>
++#include <pthread.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <wayland-client.h>
+@@ -141,7 +144,7 @@ static void reloadCursors(void)
+ {
+   if (wlWm.cursorTheme)
+     for (LG_DSPointer pointer = LG_POINTER_ARROW; pointer < LG_POINTER_COUNT; ++pointer)
+-      for (const char ** names = nameLists[pointer]; *names; ++names)
++      for (const char ** names = nameLists[pointer]; names && *names; ++names)
+         if (loadThemedCursor(*names, wlWm.cursors + pointer, wlWm.cursorHot + pointer))
+           break;
+ }
+@@ -214,9 +217,11 @@ void waylandCursorScaleChange(void)
+   memcpy(old, wlWm.cursors, sizeof(old));
+   memset(wlWm.cursors, 0, sizeof(wlWm.cursors));
+ 
+-  /* the diagnostic cursor is not part of the cursor theme */
++  /* the diagnostic and the guest's cursor are not part of the cursor theme */
+   wlWm.cursors[LG_POINTER_SQUARE] = old[LG_POINTER_SQUARE];
+   old[LG_POINTER_SQUARE]          = NULL;
++  wlWm.cursors[LG_POINTER_GUEST]  = old[LG_POINTER_GUEST];
++  old[LG_POINTER_GUEST]           = NULL;
+ 
+   if (wlWm.cursorTheme)
+     wl_cursor_theme_destroy(wlWm.cursorTheme);
+@@ -232,8 +237,12 @@ void waylandCursorScaleChange(void)
+       wl_surface_destroy(old[i]);
+ }
+ 
++// setPointer and setGuestPointer come from several threads.
++static pthread_mutex_t pointerLock = PTHREAD_MUTEX_INITIALIZER;
++
+ void waylandSetPointer(LG_DSPointer pointer)
+ {
++  pthread_mutex_lock(&pointerLock);
+   wlWm.cursorId   = pointer;
+   wlWm.cursor     = wlWm.cursors[pointer];
+   wlWm.cursorHotX = wlWm.cursorHot[pointer].x;
+@@ -243,4 +252,87 @@ void waylandSetPointer(LG_DSPointer pointer)
+       wlWm.cursorScale, wlWm.input.pointerInSurface);
+   if (wlWm.pointer)
+     wl_pointer_set_cursor(wlWm.pointer, wlWm.pointerEnterSerial, wlWm.cursor, wlWm.cursorHotX, wlWm.cursorHotY);
++  pthread_mutex_unlock(&pointerLock);
++}
++
++static void guestBufferRelease(void * data, struct wl_buffer * buffer)
++{
++  wl_buffer_destroy(buffer);
++}
++
++static const struct wl_buffer_listener guestBufferListener =
++{
++  .release = guestBufferRelease,
++};
++
++// The guest's cursor as the real pointer: the compositor moves it with the
++// mouse, so it never lags; only its image comes from the guest. It is shown
++// at 1/scale of its pixel size (the guest's pixels as this window shows them)
++// through a viewport, so it stays sharp at fractional scales.
++void waylandSetGuestPointer(int w, int h, int hx, int hy, const uint32_t * argb,
++    double scale)
++{
++  static struct wp_viewport * viewport;
++  struct wl_buffer * buffer = NULL;
++  if (argb && w > 0 && h > 0)
++  {
++    const size_t size = (size_t)w * h * 4;
++    const int fd = memfd_create("lg-guest-cursor", MFD_CLOEXEC);
++    void * map = MAP_FAILED;
++    if (fd >= 0 && ftruncate(fd, size) == 0)
++      map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (map != MAP_FAILED)
++    {
++      memcpy(map, argb, size);
++      munmap(map, size);
++      struct wl_shm_pool * pool = wl_shm_create_pool(wlWm.shm, fd, size);
++      buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4,
++          WL_SHM_FORMAT_ARGB8888);
++      wl_shm_pool_destroy(pool);
++      wl_buffer_add_listener(buffer, &guestBufferListener, NULL);
++    }
++    else
++      DEBUG_ERROR("Failed to create the guest cursor buffer: %d", errno);
++    if (fd >= 0)
++      close(fd);
++  }
++
++  if (scale <= 0)
++    scale = 1.0;
++
++  pthread_mutex_lock(&pointerLock);
++  struct wl_surface ** surface = &wlWm.cursors[LG_POINTER_GUEST];
++  if (!*surface)
++    *surface = wl_compositor_create_surface(wlWm.compositor);
++
++  if (buffer && wlWm.viewporter)
++  {
++    if (!viewport)
++      viewport = wp_viewporter_get_viewport(wlWm.viewporter, *surface);
++    wp_viewport_set_destination(viewport,
++        lround(fmax(1.0, w / scale)), lround(fmax(1.0, h / scale)));
++  }
++  else if (buffer)
++    wl_surface_set_buffer_scale(*surface, lround(fmax(1.0, scale)));
++
++  // the old buffer is destroyed when the compositor releases it
++  wl_surface_attach(*surface, buffer, 0, 0);
++  if (buffer)
++    wl_surface_damage(*surface, 0, 0, INT32_MAX, INT32_MAX);
++  wl_surface_commit(*surface);
++
++  wlWm.cursorHot[LG_POINTER_GUEST].x = lround(hx / scale);
++  wlWm.cursorHot[LG_POINTER_GUEST].y = lround(hy / scale);
++  if (wlWm.cursorId == LG_POINTER_GUEST && wlWm.pointer)
++  {
++    wlWm.cursor     = *surface;
++    wlWm.cursorHotX = wlWm.cursorHot[LG_POINTER_GUEST].x;
++    wlWm.cursorHotY = wlWm.cursorHot[LG_POINTER_GUEST].y;
++    wl_pointer_set_cursor(wlWm.pointer, wlWm.pointerEnterSerial, wlWm.cursor,
++        wlWm.cursorHotX, wlWm.cursorHotY);
++  }
++  pthread_mutex_unlock(&pointerLock);
++
++  // from another thread, nothing else flushes this soon
++  wl_display_flush(wlWm.display);
+ }
+diff --git a/client/displayservers/Wayland/wayland.c b/client/displayservers/Wayland/wayland.c
+index 505d2789..d3e74c4a 100644
+--- a/client/displayservers/Wayland/wayland.c
++++ b/client/displayservers/Wayland/wayland.c
+@@ -368,6 +368,7 @@ struct LG_DisplayServerOps LGDS_Wayland =
+   .getFramePeriod      = waylandGetFramePeriod,
+   .guestPointerUpdated = waylandGuestPointerUpdated,
+   .setPointer          = waylandSetPointer,
++  .setGuestPointer     = waylandSetGuestPointer,
+   .grabPointer         = waylandGrabPointer,
+   .ungrabPointer       = waylandUngrabPointer,
+   .isPointerGrabbed    = waylandIsPointerGrabbed,
+diff --git a/client/displayservers/Wayland/wayland.h b/client/displayservers/Wayland/wayland.h
+index 59e4a74f..2cfb228f 100644
+--- a/client/displayservers/Wayland/wayland.h
++++ b/client/displayservers/Wayland/wayland.h
+@@ -364,6 +364,8 @@ void waylandCBInvalidate(void);
+ bool waylandCursorInit(void);
+ void waylandCursorFree(void);
+ void waylandSetPointer(LG_DSPointer pointer);
++void waylandSetGuestPointer(int w, int h, int hx, int hy, const uint32_t * argb,
++    double scale);
+ void waylandCursorScaleChange(void);
+ 
+ // gl module
+diff --git a/client/include/interface/displayserver.h b/client/include/interface/displayserver.h
+index eae3b289..40c7c8a8 100644
+--- a/client/include/interface/displayserver.h
++++ b/client/include/interface/displayserver.h
+@@ -89,6 +89,8 @@ typedef enum LG_DSPointer
+   LG_POINTER_RESIZE_NWSE,
+   LG_POINTER_HAND,
+   LG_POINTER_NOT_ALLOWED,
++  /* the guest's own cursor image (setGuestPointer) */
++  LG_POINTER_GUEST,
+ }
+ LG_DSPointer;
+ 
+@@ -101,7 +103,7 @@ typedef enum LG_DSWaitFrameResult
+ }
+ LG_DSWaitFrameResult;
+ 
+-#define LG_POINTER_COUNT (LG_POINTER_NOT_ALLOWED + 1)
++#define LG_POINTER_COUNT (LG_POINTER_GUEST + 1)
+ 
+ typedef void (*LG_DSEventCallback)(void * opaque);
+ 
+@@ -210,6 +212,13 @@ struct LG_DisplayServerOps
+   /* dm specific cursor implementations */
+   void (*guestPointerUpdated)(double x, double y, double localX, double localY);
+   void (*setPointer)(LG_DSPointer pointer);
++
++  /* Optional: the image LG_POINTER_GUEST shows, so the guest's cursor can be
++   * the real local pointer (the compositor moves it; no frame of latency).
++   * argb: w x h premultiplied ARGB8888 pixels, or NULL for no cursor; the
++   * hotspot is hx,hy; scale is guest pixels per surface unit. Any thread. */
++  void (*setGuestPointer)(int w, int h, int hx, int hy, const uint32_t * argb,
++      double scale);
+   void (*grabKeyboard)(void);
+   void (*ungrabKeyboard)(void);
+   /* (un)grabPointer is used to toggle cursor tracking/confine in normal mode */
+diff --git a/client/src/config.c b/client/src/config.c
+index afde2e30..ad6a6e81 100644
+--- a/client/src/config.c
++++ b/client/src/config.c
+@@ -224,6 +224,15 @@ static struct Option options[] =
+     .type           = OPTION_TYPE_BOOL,
+     .value.x_bool   = false,
+   },
++  {
++    .module         = "win",
++    .name           = "nativeCursor",
++    .description    = "Show the guest's cursor as the real local pointer (moved "
++      "by the compositor: no lag, sized for each screen) instead of drawing it "
++      "into the window; Wayland only",
++    .type           = OPTION_TYPE_BOOL,
++    .value.x_bool   = true,
++  },
+   {
+     .module         = "win",
+     .name           = "cropMonitor",
+@@ -744,6 +753,7 @@ bool config_load(int argc, char * argv[])
+   g_params.minimizeOnFocusLoss = option_get_bool("win", "minimizeOnFocusLoss");
+   g_params.setGuestRes         = option_get_bool("win", "setGuestRes"        );
+   g_params.cropToWindow        = option_get_bool("win", "cropToWindow"       );
++  g_params.nativeCursor        = option_get_bool("win", "nativeCursor"       );
+   {
+     const char * size = option_get_string("win", "cropMonitor");
+     if (!size || sscanf(size, "%dx%d",
+diff --git a/client/src/core.c b/client/src/core.c
+index a9700dee..76ffc91d 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -36,6 +36,9 @@
+ #include "common/version.h"
+ 
+ #include <math.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #define RESIZE_TIMEOUT (10 * 1000) // 10ms
+ 
+@@ -231,6 +234,128 @@ static void setAutoCapture(bool active)
+   core_updateKeyboardGrab();
+ }
+ 
++// win:nativeCursor: the guest's cursor is the local pointer itself (the
++// display server's setGuestPointer), so the compositor moves it with no lag
++// and draws it at each screen's scale; the renderer draws it only while the
++// pointer is captured (relative input) or the display server can't.
++static struct
++{
++  pthread_mutex_t lock;
++  uint32_t * argb;
++  int        w, h, hx, hy;
++  bool       visible;
++  double     scale;
++}
++native = { .lock = PTHREAD_MUTEX_INITIALIZER, .scale = 1.0 };
++
++bool core_nativeCursor(void)
++{
++  return g_params.nativeCursor && g_state.ds->setGuestPointer &&
++    !g_cursor.grab;
++}
++
++static void nativeApplyLocked(void)
++{
++  if (g_state.ds->setGuestPointer)
++    g_state.ds->setGuestPointer(native.w, native.h, native.hx, native.hy,
++        native.visible ? native.argb : NULL, native.scale);
++}
++
++// Converts a guest cursor shape to premultiplied ARGB8888. Inverting pixels
++// (monochrome and masked cursors) can't be shown by a compositor: black.
++void core_nativeCursorShape(LG_RendererCursor type, int w, int h, int pitch,
++    const uint8_t * data)
++{
++  if (!g_params.nativeCursor || !g_state.ds->setGuestPointer || !data ||
++      w <= 0 || h <= 0)
++    return;
++  if (type == LG_CURSOR_MONOCHROME)
++    h /= 2;
++
++  uint32_t * argb = malloc((size_t)w * h * 4);
++  if (!argb)
++    return;
++  for (int y = 0; y < h; ++y)
++    for (int x = 0; x < w; ++x)
++    {
++      uint32_t out;
++      if (type == LG_CURSOR_MONOCHROME)
++      {
++        const uint8_t bit = 0x80 >> (x % 8);
++        const bool and = data[(size_t)pitch * y       + x / 8] & bit;
++        const bool xor = data[(size_t)pitch * (y + h) + x / 8] & bit;
++        out = and ? (xor ? 0xFF000000 : 0) : (xor ? 0xFFFFFFFF : 0xFF000000);
++      }
++      else
++      {
++        uint32_t src;
++        memcpy(&src, data + (size_t)pitch * y + (size_t)x * 4, 4);
++        if (type == LG_CURSOR_MASKED_COLOR)
++          out = !(src & 0xFF000000) ? src | 0xFF000000 :  // opaque colour
++                (src & 0x00FFFFFF)  ? 0xFF000000 : 0;     // inverts: black
++        else
++        {
++          // straight alpha (BGRA, as ARGB8888 in memory): premultiply
++          const uint32_t a = src >> 24;
++          out = a << 24 |
++            (((src >> 16 & 0xFF) * a + 127) / 255) << 16 |
++            (((src >>  8 & 0xFF) * a + 127) / 255) <<  8 |
++            (((src       & 0xFF) * a + 127) / 255);
++        }
++      }
++      argb[(size_t)y * w + x] = out;
++    }
++
++  pthread_mutex_lock(&native.lock);
++  free(native.argb);
++  native.argb = argb;
++  native.w    = w;
++  native.h    = h;
++  nativeApplyLocked();
++  pthread_mutex_unlock(&native.lock);
++}
++
++void core_nativeCursorState(bool visible, int hx, int hy)
++{
++  if (!g_params.nativeCursor || !g_state.ds->setGuestPointer)
++    return;
++  pthread_mutex_lock(&native.lock);
++  if (visible != native.visible || hx != native.hx || hy != native.hy)
++  {
++    native.visible = visible;
++    native.hx      = hx;
++    native.hy      = hy;
++    nativeApplyLocked();
++  }
++  pthread_mutex_unlock(&native.lock);
++}
++
++// guest pixels per window unit: the cursor's size on this screen
++static void nativeCursorScale(double scale)
++{
++  if (!g_params.nativeCursor || !g_state.ds->setGuestPointer || scale <= 0)
++    return;
++  pthread_mutex_lock(&native.lock);
++  if (fabs(scale - native.scale) > 0.001)
++  {
++    native.scale = scale;
++    if (native.argb)
++      nativeApplyLocked();
++  }
++  pthread_mutex_unlock(&native.lock);
++}
++
++// The pointer while it is over the guest's picture.
++static void setViewPointer(void)
++{
++  g_cursor.draw =
++    ((g_params.alwaysShowCursor || g_params.captureInputOnly) ?
++      true : g_cursor.inView) && !core_nativeCursor();
++  if (g_cursor.inView && g_params.hideMouse)
++    g_state.ds->setPointer(core_nativeCursor() ?
++        LG_POINTER_GUEST : LG_POINTER_NONE);
++}
++
+ static void applyView(bool active, bool force)
+ {
+   if (active && !g_cursor.viewReq)
+@@ -249,9 +374,7 @@ static void applyView(bool active, bool force)
+       g_cursor.inView, g_cursor.viewReq, force);
+ 
+   g_cursor.inView            = active;
+-  g_cursor.draw              =
+-    (g_params.alwaysShowCursor || g_params.captureInputOnly)
+-    ? true : g_cursor.inView;
++  setViewPointer();
+   g_cursor.redraw            = true;
+   app_invalidateWindow(false);
+   g_cursor.motionValid       = false;
+@@ -259,12 +382,7 @@ static void applyView(bool active, bool force)
+     !g_cursor.grab && !g_params.captureInputOnly;
+ 
+   g_cursor.warpState = g_cursor.inView ? WARP_STATE_ON : WARP_STATE_OFF;
+-  if (g_cursor.inView)
+-  {
+-    if (g_params.hideMouse)
+-      g_state.ds->setPointer(LG_POINTER_NONE);
+-  }
+-  else
++  if (!g_cursor.inView)
+   {
+     // A seamless window shows a normal pointer where Windows' cursor isn't
+     // drawn (LG's square dot would look like no pointer at all).
+@@ -377,6 +495,12 @@ void core_setGrabQuiet(bool enable)
+   if (g_cursor.grab == enable)
+     return;
+ 
++  // Captured (relative) input hides the pointer: the renderer draws the
++  // guest's cursor then; released, it is the native pointer again.
++  g_cursor.grab = enable;
++  setViewPointer();
++  g_cursor.grab = !enable;
++
+   cancelSurfaceExit("capture");
+   g_cursor.acc.x       = 0.0;
+   g_cursor.acc.y       = 0.0;
+@@ -736,6 +860,7 @@ void core_updatePositionInfo(void)
+ 
+   g_cursor.scale.x  = (float)srcW / (float)g_state.dstRect.w;
+   g_cursor.scale.y  = (float)srcH / (float)g_state.dstRect.h;
++  nativeCursorScale(g_cursor.scale.x);
+ 
+   if (!g_state.posInfoValid)
+   {
+diff --git a/client/src/core.h b/client/src/core.h
+index 9ca4b156..9d59b1c6 100644
+--- a/client/src/core.h
++++ b/client/src/core.h
+@@ -24,6 +24,8 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include "interface/renderer.h"
++
+ bool core_inputEnabled(void);
+ void core_updateKeyboardLEDsSync(void);
+ void core_updateKeyboardGrab(void);
+@@ -55,4 +57,10 @@ void core_resetOverlayInputState(void);
+ void core_updateOverlayState(void);
+ void core_setTitle(const char * title);
+ 
++
++// win:nativeCursor (core.c)
++bool core_nativeCursor(void);
++void core_nativeCursorShape(LG_RendererCursor type, int w, int h, int pitch,
++    const uint8_t * data);
++void core_nativeCursorState(bool visible, int hx, int hy);
+ #endif
+diff --git a/client/src/main.c b/client/src/main.c
+index a53e071c..472dc9ab 100644
+--- a/client/src/main.c
++++ b/client/src/main.c
+@@ -1366,9 +1366,16 @@ int main_cursorThread(void * unused)
+       g_cursor.guest.valid   = valid;
+     }
+     if (pointer.flags & LG_TRANSPORT_POINTER_SHAPE)
++    {
+       renderQueue_sourceCursorImage(RENDER_QUEUE_SOURCE_PRIMARY,
+           sourceGeneration, cursorType, pointer.width, pointer.height,
+           pointer.pitch, pointer.shape);
++      // straight to the local pointer: no frame of delay
++      core_nativeCursorShape(cursorType, pointer.width, pointer.height,
++          pointer.pitch, pointer.shape);
++    }
++    if (valid)
++      core_nativeCursorState(guestVisible, hx, hy);
+ 
+     if (pointer.flags & LG_TRANSPORT_POINTER_COLOR_TRANSFORM)
+       renderQueue_sourceCursorColorTransform(RENDER_QUEUE_SOURCE_PRIMARY,
+diff --git a/client/src/main.h b/client/src/main.h
+index 02ac0a2c..df750d50 100644
+--- a/client/src/main.h
++++ b/client/src/main.h
+@@ -231,6 +231,7 @@ struct AppParams
+   /* seamless app windows: show only the app's visible frame,
+    * which the guest reports; the guest monitor stays cropMonitorW x H */
+   bool                 cropToWindow;
++  bool                 nativeCursor;
+   int                  cropMonitorW, cropMonitorH;
+   int                  fpsMin;
+   LG_RendererRotate    winRotate;

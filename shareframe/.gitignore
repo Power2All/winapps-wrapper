@@ -1,0 +1,11 @@
+# compiled guest binaries (tray/guest: make)
+*.exe
+*.dll
+# python
+__pycache__/
+*.pyc
+# release archives
+*.zip
+*.AppImage
+# patch-set work files
+patches/**/.m*-*

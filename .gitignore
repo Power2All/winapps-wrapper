@@ -1,0 +1,15 @@
+# build output (cargo, AppImage)
+/target
+/dist
+*.AppImage
+*.AppImage.new
+*.zip
+# bundled Windows drivers/installers: built elsewhere, shipped only inside the AppImage
+*.exe
+*.dll
+*.sys
+*.cat
+*.inf
+*.cer
+# local VM dumps (machine-specific: UUID, MACs, disk paths)
+RDPWindows-*.xml

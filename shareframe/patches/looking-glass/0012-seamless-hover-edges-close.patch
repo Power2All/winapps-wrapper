@@ -1,0 +1,242 @@
+diff --git a/client/src/app.c b/client/src/app.c
+index 74013a82..679b84ec 100644
+--- a/client/src/app.c
++++ b/client/src/app.c
+@@ -391,6 +391,13 @@ void app_sendWindowState(uint32_t state)
+ 
+ void app_handleButtonPressInternal(int button)
+ {
++  // On a seamless window's edge: the window manager resizes it.
++  if (button == 1 && g_cursor.resizeEdge && !app_isOverlayMode())
++  {
++    g_state.ds->beginMoveResize(g_cursor.resizeEdge);
++    return;
++  }
++
+   g_cursor.buttons |= (1U << button);
+   if (button == 1)
+   {
+diff --git a/client/src/core.c b/client/src/core.c
+index 547596af..a9700dee 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -49,9 +49,53 @@
+   } \
+   while (0)
+ 
++// Seamless app windows (win:cropToWindow) take the pointer on hover, like
++// native windows (Windows shows hover effects and its cursor there); others
++// only when focused. The keyboard always follows focus.
++static inline bool pointerFocus(void)
++{
++  return g_state.focused || g_params.cropToWindow;
++}
++
++// win:cropToWindow: Windows' resize borders are invisible strips outside the
++// app's visible frame, so outside this window. Its outer few pixels resize it
++// instead, as on a borderless Linux window (not while maximized).
++#define RESIZE_EDGE_PX 5.0
++
++static uint32_t cropResizeEdge(void)
++{
++  if (!g_params.cropToWindow || !g_state.ds->beginMoveResize ||
++      !g_cursor.inWindow || atomic_load(&g_state.crop.maximized))
++    return 0;
++
++  const double x = g_cursor.pos.x, y = g_cursor.pos.y;
++  uint32_t edge = 0;
++  if (y < RESIZE_EDGE_PX)
++    edge |= 1;  // top
++  else if (y >= g_state.windowH - RESIZE_EDGE_PX)
++    edge |= 2;  // bottom
++  if (x < RESIZE_EDGE_PX)
++    edge |= 4;  // left
++  else if (x >= g_state.windowW - RESIZE_EDGE_PX)
++    edge |= 8;  // right
++  return edge;
++}
++
++static LG_DSPointer resizeEdgePointer(uint32_t edge)
++{
++  switch (edge)
++  {
++    case 1: case 2: return LG_POINTER_RESIZE_NS;
++    case 4: case 8: return LG_POINTER_RESIZE_EW;
++    case 5: case 10: return LG_POINTER_RESIZE_NWSE;
++    default: return LG_POINTER_RESIZE_NESW;
++  }
++}
++
+ static bool isInView(void)
+ {
+   return
++    !g_cursor.resizeEdge &&
+     g_cursor.pos.x >= g_state.dstRect.x                     &&
+     g_cursor.pos.x <  g_state.dstRect.x + g_state.dstRect.w &&
+     g_cursor.pos.y >= g_state.dstRect.y                     &&
+@@ -222,8 +266,11 @@ static void applyView(bool active, bool force)
+   }
+   else
+   {
++    // A seamless window shows a normal pointer where Windows' cursor isn't
++    // drawn (LG's square dot would look like no pointer at all).
+     if (g_params.hideMouse)
+-      g_state.ds->setPointer(LG_POINTER_SQUARE);
++      g_state.ds->setPointer(g_params.cropToWindow ?
++        LG_POINTER_ARROW : LG_POINTER_SQUARE);
+   }
+ 
+   core_updateKeyboardGrab();
+@@ -262,11 +309,11 @@ void core_setCursorInView(bool enable)
+     cancelSurfaceExit("view");
+ 
+   if (g_cursor.exit &&
+-      (enable || !g_state.focused || !g_cursor.inWindow ||
++      (enable || !pointerFocus() || !g_cursor.inWindow ||
+        g_state.ignoreInput || !g_state.posInfoValid || app_isOverlayMode()))
+     cancelExit(enable ? "view" : "state");
+ 
+-  if (enable && !g_state.focused)
++  if (enable && !pointerFocus())
+   {
+     MTRACE("view skip=focus");
+     return;
+@@ -479,15 +526,27 @@ static void cropRequestFrameSize(void)
+     DEBUG_WARN("Window-resize control failed with status %d", status);
+ }
+ 
++// The launcher waits for windows during an app's first seconds (splash
++// screens); after that, an app window that goes away closes this one.
++#define CROP_STARTUP_US (10 * 1000000ULL)
++
+ void core_handleGuestWindowRect(int x, int y, int w, int h)
+ {
+   if (!g_params.cropToWindow)
+     return;
+   if (w <= 0 || h <= 0)
+   {
++    // The app's window is gone: this one closes soon (main.c's tick), unless
++    // the app shows another (a splash screen handing over, early on).
++    if (atomic_load(&g_state.crop.valid) && g_state.crop.shownAt &&
++        microtime() - g_state.crop.shownAt > CROP_STARTUP_US)
++      atomic_store(&g_state.crop.goneAt, microtime());
+     atomic_store(&g_state.crop.valid, false);
+     return;
+   }
++  atomic_store(&g_state.crop.goneAt, 0);
++  if (!g_state.crop.shownAt)
++    g_state.crop.shownAt = microtime();
+ 
+   DEBUG_INFO("Guest app window: %dx%d at %d,%d", w, h, x, y);
+   const bool sized = atomic_load(&g_state.crop.valid) &&
+@@ -700,7 +759,7 @@ void core_updatePositionInfo(void)
+ done:
+   if (g_cursor.surfaceExit)
+   {
+-    if (g_cursor.viewReq && g_cursor.inWindow && g_state.focused &&
++    if (g_cursor.viewReq && g_cursor.inWindow && pointerFocus() &&
+         !g_state.ignoreInput && g_state.posInfoValid &&
+         !app_isOverlayMode())
+     {
+@@ -839,7 +898,7 @@ static void handleMouseAbsolute(bool inputEnabled, bool absolute)
+ {
+   if (g_cursor.grab || !g_cursor.inWindow || !g_cursor.valid ||
+       !g_state.haveSrcSize || !g_state.posInfoValid ||
+-      !g_state.focused || g_cursor.realigning ||
++      !pointerFocus() || g_cursor.realigning ||
+       app_isOverlayMode() || !inputEnabled || !absolute)
+     return;
+ 
+@@ -955,12 +1014,16 @@ void core_handleMousePosition(double x, double y)
+   g_cursor.valid       = true;
+   g_cursor.motionValid = true;
+ 
++  const uint32_t edge     = cropResizeEdge();
++  const bool edgeChanged  = edge != g_cursor.resizeEdge;
++  g_cursor.resizeEdge     = edge;
++
+   const bool inputEnabled = core_inputEnabled();
+   const bool absolute     = inputEnabled &&
+     lgInput_supports(LG_INPUT_SUPPORT_MOUSE_ABSOLUTE);
+   const bool canTrack     = !g_cursor.grab && g_cursor.inWindow &&
+     g_state.haveSrcSize && g_state.posInfoValid &&
+-    g_state.dstRect.valid && g_state.focused &&
++    g_state.dstRect.valid && pointerFocus() &&
+     !app_isOverlayMode() && inputEnabled;
+   if (canTrack && !g_cursor.realigning)
+   {
+@@ -974,6 +1037,9 @@ void core_handleMousePosition(double x, double y)
+   }
+ 
+   handleMouseAbsolute(inputEnabled, absolute);
++  // After the view change above, which set its own pointer.
++  if (edgeChanged && edge)
++    g_state.ds->setPointer(resizeEdgePointer(edge));
+ 
+   if (!canTrack)
+   {
+@@ -1108,7 +1174,7 @@ void core_handleMouseNormal(double ex, double ey)
+    * done after the inView test has been performed so that when focus is gained
+    * we know if we should be drawing the cursor.
+    */
+-  if (!g_state.focused)
++  if (!pointerFocus())
+   {
+     core_setCursorInView(inView);
+     return;
+diff --git a/client/src/main.c b/client/src/main.c
+index 22d0af23..a53e071c 100644
+--- a/client/src/main.c
++++ b/client/src/main.c
+@@ -236,6 +236,10 @@ static bool fpsTimerFn(void * unused)
+   return true;
+ }
+ 
++// How long an app may be without a window (replacing it) before its
++// win:cropToWindow window closes.
++#define CROP_GONE_US (1500 * 1000ULL)
++
+ static bool tickTimerFn(void * unused)
+ {
+   static unsigned long long tickCount = 0;
+@@ -253,6 +257,15 @@ static bool tickTimerFn(void * unused)
+   if (needsRender)
+     app_invalidateWindow(false);
+ 
++  // win:cropToWindow: the app's window closed and none came back.
++  const uint64_t goneAt = atomic_load(&g_state.crop.goneAt);
++  if (goneAt && microtime() - goneAt > CROP_GONE_US)
++  {
++    DEBUG_INFO("The app's window closed: closing");
++    atomic_store(&g_state.crop.goneAt, 0);
++    app_setState(APP_STATE_SHUTDOWN);
++  }
++
+   ++tickCount;
+   return true;
+ }
+diff --git a/client/src/main.h b/client/src/main.h
+index 5de59e2a..02ac0a2c 100644
+--- a/client/src/main.h
++++ b/client/src/main.h
+@@ -157,6 +157,10 @@ struct AppState
+     /* maximized (either side asked): the app fills this window, never the
+      * other way round */
+     _Atomic(bool) maximized;
++    /* when the app's frame first showed, and when its window went away
++     * (microtime; 0: not) */
++    uint64_t shownAt;
++    _Atomic(uint64_t) goneAt;
+   }
+   crop;
+   bool                 posInfoValid;
+@@ -378,6 +382,9 @@ struct CursorState
+   struct DoublePoint pressPos;
+   uint64_t           pressTime;
+   _Atomic(uint32_t)  moveSize;
++  /* win:cropToWindow: the window edges (xdg resize_edge bits) the pointer is
++   * on, where a press resizes this window; 0: none */
++  uint32_t           resizeEdge;
+ 
+   /* the scale factor for the mouse sensitiviy */
+   int sens;

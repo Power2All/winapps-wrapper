@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""WinApps tray bridge, Linux side: shows the Windows VM's tray icons in the
+Linux system tray (StatusNotifierItem, as KDE and others use) and sends clicks
+back. Talks to traybridge.exe in the VM over TCP (see tray/guest/traybridge.c
+for the protocol); works under Looking Glass and RDP alike.
+
+Settings (~/.config/winapps/winapps.conf): VM_NAME, RDP_IP (empty: libvirt's
+DHCP lease), TRAY_PORT (47800). Token: ~/.config/winapps/tray.token.
+"""
+import base64
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+CONF = os.path.expanduser("~/.config/winapps/winapps.conf")
+TOKEN = os.path.expanduser("~/.config/winapps/tray.token")
+ITEM = "org.kde.StatusNotifierItem"
+WATCHER = "org.kde.StatusNotifierWatcher"
+
+
+def config():
+    """The few winapps.conf settings we need (simple KEY="value" lines)."""
+    conf = {}
+    try:
+        for line in open(CONF, encoding="utf-8"):
+            m = re.match(r'\s*([A-Z_]+)=(.*)$', line)
+            if m:
+                try:
+                    conf[m[1]] = (shlex.split(m[2], comments=True) or [""])[0]
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return conf
+
+
+def vm_address(conf):
+    if conf.get("RDP_IP"):
+        return conf["RDP_IP"]
+    out = subprocess.run(
+        ["virsh", "-c", "qemu:///system", "domifaddr", conf.get("VM_NAME", "RDPWindows"),
+         "--source", "lease"], capture_output=True, text=True).stdout
+    m = re.search(r"ipv4\s+([\d.]+)/", out)
+    return m[1] if m else None
+
+
+class Item(dbus.service.Object):
+    """One Windows tray icon as a StatusNotifierItem, on a D-Bus connection of
+    its own: the tray forgets an item only when its connection goes away."""
+
+    PATH = "/StatusNotifierItem"
+
+    def __init__(self, bridge, icon_id):
+        self.bus = dbus.SessionBus(private=True)
+        super().__init__(self.bus, self.PATH)
+        self.bridge, self.icon_id = bridge, icon_id
+        self.title, self.tip, self.pixmap = "", "", []
+
+    def register(self):
+        try:
+            self.bus.get_object(WATCHER, "/StatusNotifierWatcher").RegisterStatusNotifierItem(
+                self.PATH, dbus_interface=WATCHER)
+        except dbus.DBusException as e:
+            print("No tray to register with:", e, file=sys.stderr)
+
+    def close(self):
+        self.remove_from_connection()
+        self.bus.close()
+
+    def update(self, title, tip, w, h, argb):
+        changed_icon = self.pixmap != [(w, h, argb)]
+        changed_tip = (self.title, self.tip) != (title, tip)
+        self.title, self.tip, self.pixmap = title, tip, [(w, h, argb)]
+        if changed_icon:
+            self.NewIcon()
+        if changed_tip:
+            self.NewTitle()
+            self.NewToolTip()
+
+    def props(self):
+        pixmap = dbus.Array([dbus.Struct((dbus.Int32(w), dbus.Int32(h), dbus.ByteArray(d)))
+                             for w, h, d in self.pixmap], signature="(iiay)")
+        return {
+            "Category": "ApplicationStatus",
+            "Id": "winapps-" + self.icon_id,
+            "Title": self.title,
+            "Status": "Active",
+            "WindowId": dbus.Int32(0),
+            "IconName": "",
+            "IconPixmap": pixmap,
+            "OverlayIconName": "",
+            "OverlayIconPixmap": dbus.Array([], signature="(iiay)"),
+            "AttentionIconName": "",
+            "AttentionIconPixmap": dbus.Array([], signature="(iiay)"),
+            "ToolTip": dbus.Struct(("", dbus.Array([], signature="(iiay)"), self.title,
+                                    self.tip if self.tip != self.title else ""),
+                                   signature="sa(iiay)ss"),
+            "ItemIsMenu": False,
+            "Menu": dbus.ObjectPath("/NO_DBUSMENU"),
+        }
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface, prop):
+        return self.props()[prop]
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        return self.props() if interface == ITEM else {}
+
+    @dbus.service.method(ITEM, in_signature="ii")
+    def Activate(self, x, y):
+        self.bridge.click(self.icon_id, "left", x, y)
+
+    @dbus.service.method(ITEM, in_signature="ii")
+    def SecondaryActivate(self, x, y):
+        self.bridge.click(self.icon_id, "middle", x, y)
+
+    @dbus.service.method(ITEM, in_signature="ii")
+    def ContextMenu(self, x, y):
+        self.bridge.click(self.icon_id, "right", x, y)
+
+    @dbus.service.method(ITEM, in_signature="is")
+    def Scroll(self, delta, orientation):
+        pass
+
+    @dbus.service.signal(ITEM)
+    def NewIcon(self):
+        pass
+
+    @dbus.service.signal(ITEM)
+    def NewTitle(self):
+        pass
+
+    @dbus.service.signal(ITEM)
+    def NewToolTip(self):
+        pass
+
+
+class Bridge:
+    def __init__(self, bus):
+        self.items = {}
+        self.sock = None
+        self.buf = b""
+        bus.add_signal_receiver(self.on_watcher, "NameOwnerChanged",
+                                dbus.BUS_DAEMON_IFACE, arg0=WATCHER)
+
+    # -- tray side
+
+    def on_watcher(self, name, old, new):
+        if new:  # the tray (re)started: it knows nothing of ours
+            for item in self.items.values():
+                item.register()
+
+    def drop(self, icon_id):
+        item = self.items.pop(icon_id, None)
+        if item:
+            item.close()
+
+    def drop_all(self):
+        for icon_id in list(self.items):
+            self.drop(icon_id)
+
+    # -- VM side
+
+    def connect(self):
+        conf = config()
+        try:
+            token = open(TOKEN, encoding="ascii").read().strip()
+        except OSError:
+            print(f"No token in {TOKEN}; run tray/install.sh", file=sys.stderr)
+            return True
+        host = vm_address(conf)
+        if not host:
+            return True  # VM not running yet
+        try:
+            sock = socket.create_connection((host, int(conf.get("TRAY_PORT") or 47800)), timeout=3)
+        except OSError:
+            return True
+        sock.setblocking(False)
+        # A VM that is forced off or crashes sends no close: notice it in ~25 s, not
+        # Linux's default 2 hours, so its icons don't linger.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 10)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        sock.sendall(f"AUTH {token}\n".encode())
+        self.sock = sock
+        GLib.io_add_watch(sock.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.on_data)
+        print(f"Connected to {host}", file=sys.stderr)
+        return False  # stop retrying
+
+    def disconnect(self):
+        if self.sock:
+            self.sock.close()
+        self.sock, self.buf = None, b""
+        self.drop_all()
+        GLib.timeout_add_seconds(5, self.connect)
+
+    def on_data(self, fd, cond):
+        try:
+            data = self.sock.recv(1 << 20)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.disconnect()
+            return False
+        self.buf += data
+        *lines, self.buf = self.buf.split(b"\n")
+        for line in lines:
+            self.on_line(line.decode("utf-8", "replace").split(" "))
+        return True
+
+    def on_line(self, f):
+        if f[0] == "DEL" and len(f) == 2:
+            self.drop(f[1])
+        elif f[0] == "ICON" and len(f) == 7:
+            icon_id = f[1]
+            title, tip = (base64.b64decode(x).decode("utf-8", "replace") for x in f[2:4])
+            w, h, argb = int(f[4]), int(f[5]), base64.b64decode(f[6])
+            if len(argb) != w * h * 4:
+                return
+            item = self.items.get(icon_id)
+            if not item:
+                item = Item(self, icon_id)
+                item.update(title, tip, w, h, argb)
+                self.items[icon_id] = item
+                item.register()
+            else:
+                item.update(title, tip, w, h, argb)
+
+    def click(self, icon_id, button, x, y):
+        if self.sock:
+            try:
+                self.sock.sendall(f"CLICK {icon_id} {button} {x} {y}\n".encode())
+            except OSError:
+                pass
+
+
+def main():
+    DBusGMainLoop(set_as_default=True)
+    bridge = Bridge(dbus.SessionBus())
+    if bridge.connect():
+        GLib.timeout_add_seconds(5, bridge.connect)
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

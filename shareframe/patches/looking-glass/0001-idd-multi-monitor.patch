@@ -1,0 +1,1307 @@
+diff --git a/idd/LGIdd/Device.cpp b/idd/LGIdd/Device.cpp
+index 1ea55138..4724e8da 100644
+--- a/idd/LGIdd/Device.cpp
++++ b/idd/LGIdd/Device.cpp
+@@ -366,7 +366,7 @@ NTSTATUS LGIddAdapterInitFinished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_
+   }
+ 
+   DEBUG_INFO("Adapter initialized, creating monitor");
+-  wrapper->context->FinishAdapterInit(0);
++  wrapper->context->FinishAdapterInit();
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -464,7 +464,7 @@ NTSTATUS LGIddMonitorSetGammaRamp(IDDCX_MONITOR monitor, const IDARG_IN_SET_GAMM
+ {
+   auto * wrapper = WdfObjectGet_CMonitorContextWrapper(monitor);
+   auto * ctx     = wrapper->context->GetDeviceContext();
+-  auto & control = ctx->GetTransport().Control();
++  auto & control = ctx->GetTransport(wrapper->context->GetSlot()).Control();
+ 
+   if (ctx->IsSoftwareMode())
+   {
+diff --git a/idd/LGIdd/capture/CSwapChainProcessor.cpp b/idd/LGIdd/capture/CSwapChainProcessor.cpp
+index ec7acdee..89e34f1b 100644
+--- a/idd/LGIdd/capture/CSwapChainProcessor.cpp
++++ b/idd/LGIdd/capture/CSwapChainProcessor.cpp
+@@ -72,15 +72,16 @@ static bool MakeGraphCfg(const D12FrameFormat& source,
+ 
+ CSwapChainProcessor::CSwapChainProcessor(CMonitorContext * monitorContext,
+     UINT64 assignmentGeneration, IDDCX_MONITOR monitor,
+-    CDeviceContext * devContext, IDDCX_SWAPCHAIN hSwapChain,
++    CDeviceContext * devContext, UINT slot, IDDCX_SWAPCHAIN hSwapChain,
+     LUID renderAdapter, std::shared_ptr<CD3D11Device> dx11Device,
+     HANDLE newFrameEvent) :
+   m_monitorContext(monitorContext),
+   m_assignmentGeneration(assignmentGeneration),
+   m_monitor(monitor),
+   m_devContext(devContext),
+-  m_transport(devContext->GetTransport().Frames()),
+-  m_control(devContext->GetTransport().Control()),
++  m_slot(slot),
++  m_transport(devContext->GetTransport(slot).Frames()),
++  m_control(devContext->GetTransport(slot).Control()),
+   m_hSwapChain(hSwapChain),
+   m_renderAdapter(renderAdapter),
+   m_dx11Device(dx11Device),
+@@ -129,7 +130,7 @@ bool CSwapChainProcessor::InitializePipeline()
+     UINT64 alignSize = CPlatformInfo::GetPageSize();
+     auto dx12Device = std::make_shared<CD3D12Device>(m_renderAdapter);
+     const CD3D12Device::InitResult result = dx12Device->Init(
+-      m_devContext->GetTransport().GetDirectMemory(), alignSize,
++      m_devContext->GetTransport(m_slot).GetDirectMemory(), alignSize,
+       !m_dx11Device->IsSoftware());
+     if (result == CD3D12Device::RETRY)
+     {
+@@ -146,7 +147,7 @@ bool CSwapChainProcessor::InitializePipeline()
+     if (result == CD3D12Device::FAILURE)
+       return false;
+ 
+-    if (!m_devContext->SetupTransport(alignSize))
++    if (!m_devContext->SetupTransport(m_slot, alignSize))
+     {
+       DEBUG_ERROR("Transport setup failed");
+       return false;
+@@ -162,7 +163,7 @@ bool CSwapChainProcessor::InitializePipeline()
+ 
+   m_resPool.Init(m_dx11Device, m_dx12Device);
+   if (!m_exec.Init(m_dx11Device, m_dx12Device,
+-      m_devContext->GetTransport().Tex()))
++      m_devContext->GetTransport(m_slot).Tex()))
+   {
+     DEBUG_ERROR("Failed to initialize the frame graph executor");
+     return false;
+@@ -352,7 +353,7 @@ void CSwapChainProcessor::SwapChainThreadCore()
+ 
+   // The replacement swap chain is fully initialized and no frame has been
+   // acquired yet, so a coalesced follow-up replug may now proceed safely.
+-  m_devContext->OnSwapChainReady();
++  m_devContext->OnSwapChainReady(m_slot);
+ 
+   // postpone sending this to ensure we dont spam messages if we end up in a
+   // restart loop while waiting for a valid configuration
+@@ -540,7 +541,7 @@ void CSwapChainProcessor::QueueGraph(const D12FrameFormat& source,
+         source, checkpoint, m_dx11Device->IsSoftware(),
+         m_renderAdapter, cfg))
+     return;
+-  CTransportManager& transport = m_devContext->GetTransport();
++  CTransportManager& transport = m_devContext->GetTransport(m_slot);
+   const uint64_t revision = transport.FrameRev();
+   if (m_haveGraphCfg && m_graphRev == revision &&
+       Frame::Same(m_graphCfg, cfg))
+@@ -555,7 +556,7 @@ void CSwapChainProcessor::QueueGraph(const D12FrameFormat& source,
+ 
+ void CSwapChainProcessor::CfgGraph()
+ {
+-  CTransportManager& transport = m_devContext->GetTransport();
++  CTransportManager& transport = m_devContext->GetTransport(m_slot);
+   const uint64_t revision = transport.FrameRev();
+   if (m_haveGraphCfg && revision != m_graphRev)
+   {
+diff --git a/idd/LGIdd/capture/CSwapChainProcessor.h b/idd/LGIdd/capture/CSwapChainProcessor.h
+index 966bd850..5d9e1d41 100644
+--- a/idd/LGIdd/capture/CSwapChainProcessor.h
++++ b/idd/LGIdd/capture/CSwapChainProcessor.h
+@@ -49,6 +49,7 @@ private:
+   UINT64                           m_assignmentGeneration;
+   IDDCX_MONITOR                    m_monitor;
+   CDeviceContext                 * m_devContext;
++  UINT                             m_slot;
+   IFrameTransport                & m_transport;
+   IControlTransport              & m_control;
+   IDDCX_SWAPCHAIN                  m_hSwapChain;
+@@ -113,7 +114,7 @@ private:
+ public:
+   CSwapChainProcessor(CMonitorContext * monitorContext,
+     UINT64 assignmentGeneration, IDDCX_MONITOR monitor,
+-    CDeviceContext * devContext, IDDCX_SWAPCHAIN hSwapChain,
++    CDeviceContext * devContext, UINT slot, IDDCX_SWAPCHAIN hSwapChain,
+     LUID renderAdapter, std::shared_ptr<CD3D11Device> dx11Device,
+     HANDLE newFrameEvent);
+   ~CSwapChainProcessor();
+diff --git a/idd/LGIdd/config/CSettings.h b/idd/LGIdd/config/CSettings.h
+index d2b7dc92..7b5c526d 100644
+--- a/idd/LGIdd/config/CSettings.h
++++ b/idd/LGIdd/config/CSettings.h
+@@ -25,6 +25,10 @@
+ #include <vector>
+ #include <string>
+ 
++// Upper bound for the static number of virtual monitors (one per IVSHMEM
++// device) that a single adapter exposes.
++static const unsigned LGIDD_MAX_MONITORS = 4;
++
+ class CSettings
+ {
+   public:
+@@ -47,8 +51,8 @@ class CSettings
+     unsigned GetDefaultRefresh100uHz() const;
+ 
+     std::wstring ReadStringValue(const wchar_t* name, const wchar_t* defaultValue = nullptr);
+-    static bool ReadBoolValue(
+-      const wchar_t * name, bool defaultValue = false)
++    static DWORD ReadDWORDValue(
++      const wchar_t * name, DWORD defaultValue = 0)
+     {
+       HKEY hKey   = nullptr;
+       LONG status = RegOpenKeyExW(
+@@ -88,7 +92,23 @@ class CSettings
+           valueSize != sizeof(value))
+         return defaultValue;
+ 
+-      return value != 0;
++      return value;
++    }
++
++    static bool ReadBoolValue(
++      const wchar_t * name, bool defaultValue = false)
++    {
++      return ReadDWORDValue(name, defaultValue ? 1 : 0) != 0;
++    }
++
++    // Number of virtual monitors; monitor N streams through IVSHMEM device
++    // (shmDevice + N).
++    static unsigned GetMonitorCount()
++    {
++      const DWORD count = ReadDWORDValue(L"Monitors", 1);
++      if (count < 1)
++        return 1;
++      return count > LGIDD_MAX_MONITORS ? LGIDD_MAX_MONITORS : count;
+     }
+ 
+     static bool ShouldLogStatistics()
+diff --git a/idd/LGIdd/display/CDeviceContext.cpp b/idd/LGIdd/display/CDeviceContext.cpp
+index f5dfde38..8f41a440 100644
+--- a/idd/LGIdd/display/CDeviceContext.cpp
++++ b/idd/LGIdd/display/CDeviceContext.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include "display/CDeviceContext.h"
+ 
++#include "display/CEdid.h"
+ #include "display/IddCxCompat.h"
+ #include "ipc/CInputPipeServer.h"
+ #include "ipc/CPipeServer.h"
+@@ -36,11 +37,44 @@
+ 
+ static const UINT IDDCX_VERSION_1_10 = 0x1A00;
+ 
++namespace
++{
++  // Clients of the extra monitors may only watch: their cursor, resolution
++  // and recovery requests are refused.
++  class CSecondaryActions final : public ITransportActions
++  {
++  public:
++    InteractionResult OnSetCursorPos(
++      const SourceKey&, int32_t, int32_t) override
++    {
++      return InteractionResult::UNAVAILABLE;
++    }
++
++    InteractionResult OnSetResolution(
++      const SourceKey&, uint32_t, uint32_t) override
++    {
++      return InteractionResult::UNAVAILABLE;
++    }
++
++    bool OnRecoveryAction(const RecoveryAction&) override
++    {
++      return false;
++    }
++  };
++
++  CSecondaryActions s_secondaryActions;
++}
++
+ CDeviceContext::CDeviceContext(WDFDEVICE wdfDevice) :
+   m_wdfDevice(wdfDevice),
+-  m_transport(CreateTransport()),
++  m_slotCount(CSettings::GetMonitorCount()),
+   m_displayConfiguration(g_settings)
+ {
++  if (m_slotCount > 1)
++    DEBUG_INFO("Configured for %u monitors", m_slotCount);
++
++  for (UINT i = 0; i < m_slotCount; ++i)
++    m_slots[i].transport = CreateTransport(i);
+ }
+ 
+ CDeviceContext::~CDeviceContext()
+@@ -65,8 +99,9 @@ CDeviceContext::~CDeviceContext()
+     m_transportTimer = nullptr;
+   }
+ 
+-  if (m_transport)
+-    m_transport->Stop();
++  for (UINT i = 0; i < m_slotCount; ++i)
++    if (m_slots[i].transport)
++      m_slots[i].transport->Stop();
+ }
+ 
+ void CDeviceContext::QueryIddCxCapabilities()
+@@ -180,25 +215,32 @@ void CDeviceContext::InitAdapter()
+   // monitor), retry from a timer until it can be opened.
+   if (!m_transportOpened)
+   {
+-    if (!m_transport)
++    // Every monitor needs its transport; opening an already open one is a
++    // no-op, so a retry simply resumes at the first slot still missing.
++    for (UINT i = 0; i < m_slotCount; ++i)
+     {
+-      DEBUG_ERROR("Failed to create the frame transport");
+-      Atomic::Store(m_initInProgress, 0);
+-      return;
+-    }
++      if (!m_slots[i].transport)
++      {
++        DEBUG_ERROR("Failed to create the frame transport (monitor %u)", i);
++        Atomic::Store(m_initInProgress, 0);
++        return;
++      }
+ 
+-    const ITransport::OpenResult result = m_transport->Open();
+-    if (result != ITransport::OpenResult::SUCCESS)
+-    {
+-      if (result == ITransport::OpenResult::RETRY)
++      const ITransport::OpenResult result = m_slots[i].transport->Open();
++      if (result != ITransport::OpenResult::SUCCESS)
+       {
+-        DEBUG_WARN("Frame transport not available yet, scheduling init retry");
+-        ScheduleInitRetry();
++        if (result == ITransport::OpenResult::RETRY)
++        {
++          DEBUG_WARN(
++            "Frame transport not available yet (monitor %u), scheduling init retry",
++            i);
++          ScheduleInitRetry();
++        }
++        else
++          DEBUG_ERROR("Failed to open the frame transport (monitor %u)", i);
++        Atomic::Store(m_initInProgress, 0);
++        return;
+       }
+-      else
+-        DEBUG_ERROR("Failed to open the frame transport");
+-      Atomic::Store(m_initInProgress, 0);
+-      return;
+     }
+     m_transportOpened = true;
+   }
+@@ -273,7 +315,7 @@ void CDeviceContext::InitAdapter()
+     return;
+   }
+   DEBUG_TRACE("Loading configured display modes");
+-  if (!m_displayConfiguration.Load(*m_transport))
++  if (!m_displayConfiguration.Load(*m_slots[0].transport))
+   {
+     Atomic::Store(m_initInProgress, 0);
+     return;
+@@ -302,7 +344,7 @@ void CDeviceContext::InitAdapter()
+     caps.Flags |= IDDCX_ADAPTER_FLAGS_CAN_PROCESS_FP16;
+ #endif
+ 
+-  caps.MaxMonitorsSupported            = 1;
++  caps.MaxMonitorsSupported            = m_slotCount;
+   caps.StaticDesktopReencodeFrameCount = 1;
+ 
+   caps.EndPointDiagnostics.Size             = sizeof(caps.EndPointDiagnostics);
+@@ -372,7 +414,7 @@ void CDeviceContext::InitAdapter()
+   DEBUG_INFO("Adapter initialization request complete; returning to IddCx");
+ }
+ 
+-void CDeviceContext::FinishAdapterInit(UINT connectorIndex)
++void CDeviceContext::FinishAdapterInit()
+ {
+   // Try to co-exist with the virtual video device by telling IddCx which
+   // hardware adapter we prefer to render on. Do this only after the adapter
+@@ -395,75 +437,93 @@ void CDeviceContext::FinishAdapterInit(UINT connectorIndex)
+   }
+ 
+   if (!monitorDisabled)
+-  {
+-    FinishInit(connectorIndex);
+-    return;
+-  }
+-
+-  if (arrivalPending)
+-    m_monitorManager.Enable();
++    FinishInit(0);
++  else if (arrivalPending)
++    m_slots[0].monitor.Enable();
+   else
+   {
+     // Recovery can intentionally disable the monitor before the adapter's
+     // first arrival. This is still a valid synchronization boundary: allow a
+     // later NORMAL request to re-enable the monitor instead of waiting for an
+     // arrival that ACTIVE deliberately suppressed.
+-    m_transport->SyncRecovery();
++    m_slots[0].transport->SyncRecovery();
+   }
++
++  // The extra monitors do not take part in recovery; they always arrive.
++  for (UINT i = 1; i < m_slotCount; ++i)
++    FinishInit(i);
+ }
+ 
+-void CDeviceContext::FinishInit(UINT connectorIndex)
++void CDeviceContext::FinishInit(UINT slot)
+ {
+   CDisplayConfiguration::Description description =
+     m_displayConfiguration.GetDescription();
+-  const bool arrived = m_monitorManager.Create(
+-    connectorIndex, m_adapter, std::move(description.edid), this);
++
++  // Slot 0 keeps the original EDID; the others need a distinct serial so
++  // Windows treats them as separate monitors.
++  if (slot)
++    CEdid::SetSerialNumber(description.edid, slot + 1);
++
++  // The slot doubles as the connector index.
++  const bool arrived = m_slots[slot].monitor.Create(
++    slot, m_adapter, std::move(description.edid), this);
+   if (arrived)
+-    m_transport->SyncRecovery();
+-  CompleteRecoveryArrival(arrived);
++    m_slots[slot].transport->SyncRecovery();
++  if (slot == 0)
++    CompleteRecoveryArrival(arrived);
+ }
+ 
+-void CDeviceContext::ReplugMonitor()
++void CDeviceContext::ReplugMonitor(UINT slot)
+ {
+-  if (m_monitorManager.Replug() ==
++  if (m_slots[slot].monitor.Replug() ==
+       CMonitorManager::ReplugAction::CREATE)
+-    FinishInit(0);
++    FinishInit(slot);
+ }
+ 
+ void CDeviceContext::ReloadSettings()
+ {
+-  if (!m_displayConfiguration.ReloadSettings(*m_transport))
++  if (!m_displayConfiguration.ReloadSettings(*m_slots[0].transport))
+     return;
+ 
+-  ReplugMonitor();
++  // The mode list is shared by every monitor.
++  for (UINT i = 0; i < m_slotCount; ++i)
++    ReplugMonitor(i);
+ }
+ 
+-void CDeviceContext::OnMonitorDestroyed(IDDCX_MONITOR monitor)
++void CDeviceContext::OnMonitorDestroyed(UINT slot, IDDCX_MONITOR monitor)
+ {
+-  m_monitorManager.OnDestroyed(monitor);
++  m_slots[slot].monitor.OnDestroyed(monitor);
+ }
+ 
+-void CDeviceContext::OnSwapChainAssigned()
++void CDeviceContext::OnSwapChainAssigned(UINT slot)
+ {
+-  m_monitorManager.OnSwapChainAssigned();
++  m_slots[slot].monitor.OnSwapChainAssigned();
+ }
+ 
+-void CDeviceContext::OnSwapChainReleased()
++void CDeviceContext::OnSwapChainReleased(UINT slot)
+ {
+-  m_monitorManager.OnSwapChainReleased();
++  m_slots[slot].monitor.OnSwapChainReleased();
+ }
+ 
+-void CDeviceContext::OnSwapChainReady()
++void CDeviceContext::OnSwapChainReady(UINT slot)
+ {
+   const CMonitorManager::ReadyAction action =
+-    m_monitorManager.OnSwapChainReady();
++    m_slots[slot].monitor.OnSwapChainReady();
++
++  // Mode requests, and with them the Helper display mode, belong to slot 0.
++  if (slot)
++  {
++    if (action.replug)
++      m_slots[slot].monitor.QueueReplug();
++    return;
++  }
+ 
+   // Do not expose the context to pipe reload requests until the initial swap
+   // chain has reached the same ready state used by the replug gate.
+   g_pipe.SetDeviceContext(this);
+ 
+   if (action.replug)
+-    m_monitorManager.QueueReplug();
++    m_slots[0].monitor.QueueReplug();
+   else if (action.setMode)
+     g_pipe.SetDisplayMode(
+       action.mode.width, action.mode.height, action.mode.refresh100uHz);
+@@ -476,15 +536,15 @@ InteractionResult CDeviceContext::SetResolution(
+ {
+   const CDisplayConfiguration::ResolutionResult result =
+     m_displayConfiguration.SetResolution(
+-      width, height, *m_transport);
++      width, height, *m_slots[0].transport);
+ 
+   switch (result.status)
+   {
+     case CDisplayConfiguration::ResolutionStatus::SUCCESS:
+-      m_monitorManager.RequestMode(result.mode);
++      m_slots[0].monitor.RequestMode(result.mode);
+       // IddCxMonitorUpdateModes[2] does not invalidate Windows' cached mode
+       // list, so depart and re-arrive the monitor to rebuild the topology.
+-      ReplugMonitor();
++      ReplugMonitor(0);
+       return InteractionResult::ACCEPTED;
+ 
+     case CDisplayConfiguration::ResolutionStatus::TOO_LARGE:
+@@ -507,7 +567,7 @@ InteractionResult CDeviceContext::SetResolution(
+ 
+ bool CDeviceContext::InitializeTransport()
+ {
+-  if (!m_transport)
++  if (!m_slots[0].transport)
+     return false;
+ 
+   if (m_transportTimer)
+@@ -540,7 +600,7 @@ bool CDeviceContext::InitializeTransport()
+         }
+ 
+         if (!context->QueueLocalRecovery(action))
+-          context->m_transport->RecoveryStatus(
++          context->m_slots[0].transport->RecoveryStatus(
+             route, session, serial, active,
+             ITransport::Recovery::FAILED, RPC_S_SERVER_UNAVAILABLE);
+         return;
+@@ -596,7 +656,7 @@ bool CDeviceContext::InitializeTransport()
+           return;
+       }
+ 
+-      context->m_transport->RecoveryStatus(
++      context->m_slots[0].transport->RecoveryStatus(
+         route, session, serial, active, state, error);
+     },
+     this);
+@@ -604,13 +664,22 @@ bool CDeviceContext::InitializeTransport()
+ 
+   // Claim the pipe recovery channel before initializing the producer session
+   // so no request cached by a prior device context can cross the handoff.
+-  if (!m_transport->Initialize())
++  if (!m_slots[0].transport->Initialize())
+   {
+     g_pipe.ClearRecoveryHandler(this);
+     m_recoveryHandlerSet = false;
+     return false;
+   }
+ 
++  for (UINT i = 1; i < m_slotCount; ++i)
++    if (!m_slots[i].transport->Initialize())
++    {
++      DEBUG_ERROR("Failed to initialize the frame transport (monitor %u)", i);
++      g_pipe.ClearRecoveryHandler(this);
++      m_recoveryHandlerSet = false;
++      return false;
++    }
++
+   WDF_TIMER_CONFIG config;
+   WDF_TIMER_CONFIG_INIT_PERIODIC(&config,
+     [](WDFTIMER timer) -> void
+@@ -645,17 +714,23 @@ bool CDeviceContext::InitializeTransport()
+   return true;
+ }
+ 
+-bool CDeviceContext::SetupTransport(size_t alignSize)
++bool CDeviceContext::SetupTransport(UINT slot, size_t alignSize)
+ {
++  CTransportManager& transport = *m_slots[slot].transport;
++
+   // Frame buffers cannot be allocated until the GPU-specific alignment is
+   // known. The swap-chain path may call this again after setup completed.
+-  if (!m_transport->Frames().GetMaxFrameSize())
++  if (!transport.Frames().GetMaxFrameSize())
+   {
+-    if (!InitializeTransport() || !m_transport->Setup(alignSize))
++    if (!InitializeTransport() || !transport.Setup(alignSize))
+       return false;
+   }
+ 
+-  if (!m_transport->Input().Start(g_inputPipeServer))
++  // Input is carried by the primary monitor only.
++  if (slot)
++    return true;
++
++  if (!transport.Input().Start(g_inputPipeServer))
+   {
+     DEBUG_ERROR("Failed to start input transport");
+     return false;
+@@ -669,21 +744,24 @@ void CDeviceContext::TransportTimer()
+   ProcessLocalRecovery();
+ 
+   // Monitor work is deferred off IddCx callback threads.
+-  switch (m_monitorManager.TakeDeferredAction())
+-  {
+-    case CMonitorManager::DeferredAction::CREATE:
+-      FinishInit(0);
+-      return;
++  for (UINT i = 0; i < m_slotCount; ++i)
++    switch (m_slots[i].monitor.TakeDeferredAction())
++    {
++      case CMonitorManager::DeferredAction::CREATE:
++        FinishInit(i);
++        return;
+ 
+-    case CMonitorManager::DeferredAction::REPLUG:
+-      ReplugMonitor();
+-      return;
++      case CMonitorManager::DeferredAction::REPLUG:
++        ReplugMonitor(i);
++        return;
+ 
+-    case CMonitorManager::DeferredAction::NONE:
+-      break;
+-  }
++      case CMonitorManager::DeferredAction::NONE:
++        break;
++    }
+ 
+-  m_transport->Process(*this);
++  m_slots[0].transport->Process(*this);
++  for (UINT i = 1; i < m_slotCount; ++i)
++    m_slots[i].transport->Process(s_secondaryActions);
+ }
+ 
+ InteractionResult CDeviceContext::OnSetCursorPos(
+@@ -834,13 +912,13 @@ void CDeviceContext::ProcessLocalRecovery()
+   {
+     DEBUG_WARN(
+       "IDD Helper is unavailable; reconciling the active recovery topology");
+-    if (!m_monitorManager.Disable())
++    if (!m_slots[0].monitor.Disable())
+     {
+       CSRWExclusiveLock lock(m_localRecoveryLock);
+       m_recoveryMonitorDisabled = false;
+     }
+     else if (reconcileAdapterReady)
+-      m_transport->SyncRecovery();
++      m_slots[0].transport->SyncRecovery();
+     return;
+   }
+ 
+@@ -863,7 +941,7 @@ void CDeviceContext::ProcessLocalRecovery()
+       adapterReady                = m_adapterReady;
+     }
+ 
+-    const bool disabled = m_monitorManager.Disable();
++    const bool disabled = m_slots[0].monitor.Disable();
+     if (!disabled)
+     {
+       CSRWExclusiveLock lock(m_localRecoveryLock);
+@@ -871,8 +949,9 @@ void CDeviceContext::ProcessLocalRecovery()
+       m_recoveryMonitorDisabled = oldMonitorDisabled;
+     }
+     if (disabled && adapterReady)
+-      m_transport->SyncRecovery();
+-    m_transport->RecoveryStatus(action.route, action.session, action.serial,
++      m_slots[0].transport->SyncRecovery();
++    m_slots[0].transport->RecoveryStatus(
++      action.route, action.session, action.serial,
+       true, disabled ? ITransport::Recovery::ACTIVE :
+       ITransport::Recovery::FAILED,
+       disabled ? ERROR_SUCCESS : ERROR_GEN_FAILURE);
+@@ -891,13 +970,14 @@ void CDeviceContext::ProcessLocalRecovery()
+   {
+     DEBUG_WARN(
+       "IDD Helper disconnected during recovery; cycling the virtual monitor");
+-    if (!m_monitorManager.Disable())
++    if (!m_slots[0].monitor.Disable())
+     {
+       {
+         CSRWExclusiveLock lock(m_localRecoveryLock);
+         m_recoveryMonitorDisabled = false;
+       }
+-      m_transport->RecoveryStatus(action.route, action.session, action.serial,
++      m_slots[0].transport->RecoveryStatus(
++        action.route, action.session, action.serial,
+         false, ITransport::Recovery::FAILED, ERROR_GEN_FAILURE);
+       return;
+     }
+@@ -919,7 +999,7 @@ void CDeviceContext::ProcessLocalRecovery()
+   }
+ 
+   if (enable)
+-    m_monitorManager.Enable();
++    m_slots[0].monitor.Enable();
+ 
+   if (waitArrival)
+     return;
+@@ -927,7 +1007,8 @@ void CDeviceContext::ProcessLocalRecovery()
+   // The normal monitor is already present. With no Helper there is no
+   // user-session topology work to perform, so monitor presence is the local
+   // completion boundary.
+-  m_transport->RecoveryStatus(action.route, action.session, action.serial,
++  m_slots[0].transport->RecoveryStatus(
++    action.route, action.session, action.serial,
+     false, ITransport::Recovery::NORMAL, ERROR_SUCCESS);
+ }
+ 
+@@ -1001,7 +1082,7 @@ void CDeviceContext::CompleteRecoveryArrival(bool arrived)
+     // The expired/superseded NORMAL operation must not leave the IDD monitor
+     // arrived while CPipe still retains the preceding ACTIVE topology. Return
+     // to that stable local state before allowing newer work to proceed.
+-    const bool disabled = m_monitorManager.Disable();
++    const bool disabled = m_slots[0].monitor.Disable();
+     {
+       CSRWExclusiveLock lock(m_localRecoveryLock);
+       m_recoveryActive          = true;
+@@ -1018,7 +1099,7 @@ void CDeviceContext::CompleteRecoveryArrival(bool arrived)
+ 
+   if (!arrived)
+   {
+-    const bool disabled = m_monitorManager.Disable();
++    const bool disabled = m_slots[0].monitor.Disable();
+     {
+       CSRWExclusiveLock lock(m_localRecoveryLock);
+       if (disabled)
+@@ -1028,7 +1109,8 @@ void CDeviceContext::CompleteRecoveryArrival(bool arrived)
+       }
+     }
+     transitionLock.unlock();
+-    m_transport->RecoveryStatus(action.route, action.session, action.serial,
++    m_slots[0].transport->RecoveryStatus(
++      action.route, action.session, action.serial,
+       false, ITransport::Recovery::FAILED, ERROR_GEN_FAILURE);
+     return;
+   }
+@@ -1051,7 +1133,8 @@ void CDeviceContext::CompleteRecoveryArrival(bool arrived)
+   if (dispatch == CPipeServer::RecoveryDispatch::SENT)
+     return;
+ 
+-  m_transport->RecoveryStatus(action.route, action.session, action.serial,
++  m_slots[0].transport->RecoveryStatus(
++    action.route, action.session, action.serial,
+     false,
+     (dispatch == CPipeServer::RecoveryDispatch::QUEUED ||
+      dispatch == CPipeServer::RecoveryDispatch::UNAVAILABLE) ?
+diff --git a/idd/LGIdd/display/CDeviceContext.h b/idd/LGIdd/display/CDeviceContext.h
+index 53a13e7c..4348e287 100644
+--- a/idd/LGIdd/display/CDeviceContext.h
++++ b/idd/LGIdd/display/CDeviceContext.h
+@@ -50,9 +50,18 @@ private:
+   bool              m_transportOpened = false;
+   std::atomic<LONG> m_initInProgress  = 0;
+ 
+-  std::unique_ptr<CTransportManager> m_transport;
+-  CDisplayConfiguration       m_displayConfiguration;
+-  CMonitorManager             m_monitorManager;
++  // One virtual monitor per slot, each streaming through its own transport.
++  // Slot 0 is the primary monitor: it alone carries input, clipboard,
++  // dynamic resolution and recovery. Other slots carry frames and cursor.
++  struct Slot
++  {
++    std::unique_ptr<CTransportManager> transport;
++    CMonitorManager                    monitor;
++  };
++
++  Slot                  m_slots[LGIDD_MAX_MONITORS];
++  UINT                  m_slotCount = 1;
++  CDisplayConfiguration m_displayConfiguration;
+ 
+   WDFTIMER m_transportTimer     = nullptr;
+   bool     m_recoveryHandlerSet = false;
+@@ -102,26 +111,26 @@ public:
+   CDeviceContext(const CDeviceContext&) = delete;
+   CDeviceContext& operator=(const CDeviceContext&) = delete;
+ 
+-  bool SetupTransport(size_t alignSize);
++  bool SetupTransport(UINT slot, size_t alignSize);
+ 
+   void InitAdapter();
+-  void FinishAdapterInit(UINT connectorIndex);
+-  void FinishInit(UINT connectorIndex);
++  void FinishAdapterInit();
++  void FinishInit(UINT slot);
+   void ReloadSettings();
+-  void ReplugMonitor();
++  void ReplugMonitor(UINT slot);
+ 
+-  void OnMonitorDestroyed(IDDCX_MONITOR monitor);
+-  void OnSwapChainAssigned();
+-  void OnSwapChainReleased();
+-  void OnSwapChainReady();
++  void OnMonitorDestroyed(UINT slot, IDDCX_MONITOR monitor);
++  void OnSwapChainAssigned(UINT slot);
++  void OnSwapChainReleased(UINT slot);
++  void OnSwapChainReady(UINT slot);
+ 
+   bool HasIddCx110DDIs() const { return m_hasIddCx110DDIs; }
+   bool CanProcessFP16 () const { return m_canProcessFP16;  }
+   bool IsSoftwareMode () const { return m_softwareMode;    }
+ 
+-  CTransportManager& GetTransport()
++  CTransportManager& GetTransport(UINT slot)
+   {
+-    return *m_transport;
++    return *m_slots[slot].transport;
+   }
+ 
+   CDisplayConfiguration& GetDisplayConfiguration()
+diff --git a/idd/LGIdd/display/CEdid.cpp b/idd/LGIdd/display/CEdid.cpp
+index 6775cca8..9ed316a4 100644
+--- a/idd/LGIdd/display/CEdid.cpp
++++ b/idd/LGIdd/display/CEdid.cpp
+@@ -546,6 +546,19 @@ bool CEdid::WriteDetailedTiming(BYTE* dtd, const CSettings::DisplayMode& mode)
+   return true;
+ }
+ 
++void CEdid::SetSerialNumber(std::vector<BYTE>& edid, UINT serial)
++{
++  if (edid.size() < sizeof(EdidBaseBlock))
++    return;
++
++  EdidBaseBlock * base = reinterpret_cast<EdidBaseBlock*>(edid.data());
++  base->serialNumber[0] = (BYTE)(serial      );
++  base->serialNumber[1] = (BYTE)(serial >>  8);
++  base->serialNumber[2] = (BYTE)(serial >> 16);
++  base->serialNumber[3] = (BYTE)(serial >> 24);
++  SetChecksum(edid.data());
++}
++
+ void CEdid::Build(bool hdr)
+ {
+   m_data.assign(
+diff --git a/idd/LGIdd/display/CEdid.h b/idd/LGIdd/display/CEdid.h
+index 0c63cd35..7efdb861 100644
+--- a/idd/LGIdd/display/CEdid.h
++++ b/idd/LGIdd/display/CEdid.h
+@@ -47,6 +47,10 @@ public:
+   static bool GetTiming(Timing& timing,
+     const CSettings::DisplayMode& mode);
+ 
++  // Rewrites the serial number of a built EDID so each monitor of the
++  // adapter has a distinct identity.
++  static void SetSerialNumber(std::vector<BYTE>& edid, UINT serial);
++
+   const BYTE* Data() const { return m_data.empty() ? nullptr : m_data.data(); }
+   UINT Size() const { return (UINT)m_data.size(); }
+ 
+diff --git a/idd/LGIdd/display/CMonitorContext.cpp b/idd/LGIdd/display/CMonitorContext.cpp
+index 839325aa..e9fd8e2d 100644
+--- a/idd/LGIdd/display/CMonitorContext.cpp
++++ b/idd/LGIdd/display/CMonitorContext.cpp
+@@ -25,16 +25,17 @@
+ #include "CDebug.h"
+ 
+ CMonitorContext::CMonitorContext(
+-    _In_ IDDCX_MONITOR monitor, CDeviceContext * device) :
++    _In_ IDDCX_MONITOR monitor, CDeviceContext * device, UINT slot) :
+   m_monitor(monitor),
+-  m_devContext(device)
++  m_devContext(device),
++  m_slot(slot)
+ {
+ }
+ 
+ CMonitorContext::~CMonitorContext()
+ {
+   UnassignSwapChain();
+-  m_devContext->OnMonitorDestroyed(m_monitor);
++  m_devContext->OnMonitorDestroyed(m_slot, m_monitor);
+ }
+ 
+ NTSTATUS CMonitorContext::AssignSwapChain(
+@@ -73,10 +74,10 @@ NTSTATUS CMonitorContext::AssignSwapChain(
+   // Publish the assignment atomically with starting its worker. An unassign
+   // now blocks on m_lock until m_swapChain exists, at which point it can
+   // signal and join the processor normally.
+-  m_devContext->OnSwapChainAssigned();
++  m_devContext->OnSwapChainAssigned(m_slot);
+   m_dx11Device = std::move(dx11Device);
+   m_swapChain.reset(new CSwapChainProcessor(
+-    this, assignmentGeneration, m_monitor, m_devContext, swapChain,
++    this, assignmentGeneration, m_monitor, m_devContext, m_slot, swapChain,
+     renderAdapter, m_dx11Device, newFrameEvent));
+   if (!m_swapChain->Start())
+   {
+@@ -85,7 +86,7 @@ NTSTATUS CMonitorContext::AssignSwapChain(
+     lock.Unlock();
+     processor.reset();
+     dx11Device.reset();
+-    m_devContext->OnSwapChainReleased();
++    m_devContext->OnSwapChainReleased(m_slot);
+     return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
+   }
+   return STATUS_SUCCESS;
+@@ -116,7 +117,7 @@ void CMonitorContext::DetachSwapChain()
+   dx11Device.reset();
+ 
+   if (hadSwapChain)
+-    m_devContext->OnSwapChainReleased();
++    m_devContext->OnSwapChainReleased(m_slot);
+ }
+ 
+ void CMonitorContext::UnassignSwapChain()
+diff --git a/idd/LGIdd/display/CMonitorContext.h b/idd/LGIdd/display/CMonitorContext.h
+index d62a78b7..3e790f13 100644
+--- a/idd/LGIdd/display/CMonitorContext.h
++++ b/idd/LGIdd/display/CMonitorContext.h
+@@ -51,6 +51,7 @@ private:
+   std::shared_ptr<CD3D11Device> m_dx11Device;
+ 
+   CDeviceContext * m_devContext;
++  UINT             m_slot;
+   std::unique_ptr<CSwapChainProcessor> m_swapChain;
+ 
+   // Incremented whenever the current assignment is replaced or unassigned.
+@@ -62,7 +63,7 @@ private:
+ 
+ public:
+   CMonitorContext(
+-    _In_ IDDCX_MONITOR monitor, CDeviceContext * device);
++    _In_ IDDCX_MONITOR monitor, CDeviceContext * device, UINT slot);
+ 
+   virtual ~CMonitorContext();
+ 
+@@ -76,6 +77,7 @@ public:
+   }
+ 
+   CDeviceContext * GetDeviceContext() { return m_devContext; }
++  UINT GetSlot() const { return m_slot; }
+ };
+ 
+ struct CMonitorContextWrapper
+diff --git a/idd/LGIdd/display/CMonitorManager.cpp b/idd/LGIdd/display/CMonitorManager.cpp
+index b1bef825..c99350c0 100644
+--- a/idd/LGIdd/display/CMonitorManager.cpp
++++ b/idd/LGIdd/display/CMonitorManager.cpp
+@@ -85,7 +85,7 @@ bool CMonitorManager::Create(UINT connectorIndex, IDDCX_ADAPTER adapter,
+   const IDDCX_MONITOR monitor = createOut.MonitorObject;
+ 
+   auto * wrapper = WdfObjectGet_CMonitorContextWrapper(monitor);
+-  wrapper->context = new CMonitorContext(monitor, owner);
++  wrapper->context = new CMonitorContext(monitor, owner, connectorIndex);
+ 
+   {
+     CSRWExclusiveLock lock(m_lock);
+diff --git a/idd/LGIdd/display/CMonitorManager.h b/idd/LGIdd/display/CMonitorManager.h
+index a98e935f..9fe866f3 100644
+--- a/idd/LGIdd/display/CMonitorManager.h
++++ b/idd/LGIdd/display/CMonitorManager.h
+@@ -81,6 +81,7 @@ private:
+   std::atomic<LONG> m_replugQueued = 0;
+ 
+ public:
++  // The connector index doubles as the device context slot of the monitor.
+   bool Create(UINT connectorIndex, IDDCX_ADAPTER adapter,
+     std::vector<BYTE> edid, CDeviceContext * owner);
+   bool Disable();
+diff --git a/idd/LGIdd/transport/CClipboardHub.cpp b/idd/LGIdd/transport/CClipboardHub.cpp
+index 9fcc6a7a..6ba0cd57 100644
+--- a/idd/LGIdd/transport/CClipboardHub.cpp
++++ b/idd/LGIdd/transport/CClipboardHub.cpp
+@@ -57,10 +57,11 @@ namespace
+   }
+ }
+ 
+-CClipboardHub::CClipboardHub(CClipboardChannel& channel) :
++CClipboardHub::CClipboardHub(CClipboardChannel& channel, bool attach) :
+   m_channel(channel)
+ {
+-  m_channel.SetHandler(this);
++  if (attach)
++    m_channel.SetHandler(this);
+ }
+ 
+ CClipboardHub::~CClipboardHub()
+diff --git a/idd/LGIdd/transport/CClipboardHub.h b/idd/LGIdd/transport/CClipboardHub.h
+index 49d8c15c..5558fd21 100644
+--- a/idd/LGIdd/transport/CClipboardHub.h
++++ b/idd/LGIdd/transport/CClipboardHub.h
+@@ -59,7 +59,9 @@ private:
+   void ClipboardReset(uint64_t epoch, uint32_t reason) override;
+ 
+ public:
+-  explicit CClipboardHub(CClipboardChannel& channel);
++  // attach=false leaves the channel to another hub (extra monitors do not
++  // carry the clipboard).
++  explicit CClipboardHub(CClipboardChannel& channel, bool attach = true);
+   ~CClipboardHub() override;
+ 
+   CClipboardHub(const CClipboardHub&) = delete;
+diff --git a/idd/LGIdd/transport/CTransportManager.cpp b/idd/LGIdd/transport/CTransportManager.cpp
+index 30d10504..c690d884 100644
+--- a/idd/LGIdd/transport/CTransportManager.cpp
++++ b/idd/LGIdd/transport/CTransportManager.cpp
+@@ -123,8 +123,8 @@ CTransportManager::Entry::~Entry()
+     CloseHandle(idleEvent);
+ }
+ 
+-CTransportManager::CTransportManager() :
+-  m_tex(m_frameRev), m_clipboard(g_pipe.Clipboard())
++CTransportManager::CTransportManager(bool clipboard) :
++  m_tex(m_frameRev), m_clipboard(g_pipe.Clipboard(), clipboard)
+ {
+   m_phaseIdle    = CreateEvent(nullptr, TRUE, TRUE, nullptr);
+   m_stoppedEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+diff --git a/idd/LGIdd/transport/CTransportManager.h b/idd/LGIdd/transport/CTransportManager.h
+index 142eafe4..c1c557d9 100644
+--- a/idd/LGIdd/transport/CTransportManager.h
++++ b/idd/LGIdd/transport/CTransportManager.h
+@@ -178,7 +178,9 @@ private:
+   void RetryFrame(Entry& entry, uint64_t now);
+ 
+ public:
+-  CTransportManager();
++  // Only the manager created with clipboard=true owns the Helper clipboard
++  // channel.
++  explicit CTransportManager(bool clipboard = true);
+   ~CTransportManager();
+ 
+   CTransportManager(const CTransportManager&) = delete;
+diff --git a/idd/LGIdd/transport/TransportFactory.cpp b/idd/LGIdd/transport/TransportFactory.cpp
+index 2d864175..b472b08c 100644
+--- a/idd/LGIdd/transport/TransportFactory.cpp
++++ b/idd/LGIdd/transport/TransportFactory.cpp
+@@ -26,6 +26,7 @@
+ #include "transport/lgmp/CLGMPTransport.h"
+ 
+ #include <new>
++#include <string>
+ 
+ namespace
+ {
+@@ -55,10 +56,10 @@ namespace
+     "Every transport kind must have a provider");
+ 
+   std::unique_ptr<CTransportManager> Build(
+-    const ResolvedTransportInstances& instances)
++    const ResolvedTransportInstances& instances, bool clipboard = true)
+   {
+     std::unique_ptr<CTransportManager> manager(
+-      new (std::nothrow) CTransportManager());
++      new (std::nothrow) CTransportManager(clipboard));
+     if (!manager)
+       return std::unique_ptr<CTransportManager>();
+ 
+@@ -70,8 +71,21 @@ namespace
+   }
+ }
+ 
+-std::unique_ptr<CTransportManager> CreateTransport()
++std::unique_ptr<CTransportManager> CreateTransport(unsigned slot)
+ {
++  if (slot)
++  {
++    // Input, clipboard, resolution and recovery stay with slot 0.
++    ResolvedTransportInstance instance;
++    instance.config          = DefaultTransportInstances().front();
++    instance.config.services =
++      TRANSPORT_SERVICE_FRAME | TRANSPORT_SERVICE_CONTROL;
++    instance.config.settings = L"shmOffset=" + std::to_wstring(slot);
++    instance.kindIndex       = 0; // LGMP
++    instance.primary         = true;
++    return Build(ResolvedTransportInstances(1, instance), false);
++  }
++
+   TransportInstances instances = g_settings.LoadTransportInstances();
+   ResolvedTransportInstances resolved;
+   bool usedDefaults = false;
+diff --git a/idd/LGIdd/transport/TransportFactory.h b/idd/LGIdd/transport/TransportFactory.h
+index cfd705d3..57fffe27 100644
+--- a/idd/LGIdd/transport/TransportFactory.h
++++ b/idd/LGIdd/transport/TransportFactory.h
+@@ -24,4 +24,6 @@
+ 
+ class CTransportManager;
+ 
+-std::unique_ptr<CTransportManager> CreateTransport();
++// Slot 0 is the primary monitor and uses the configured transports. Other
++// slots get a frame/cursor-only LGMP instance on IVSHMEM (shmDevice + slot).
++std::unique_ptr<CTransportManager> CreateTransport(unsigned slot);
+diff --git a/idd/LGIdd/transport/lgmp/CIVSHMEM.cpp b/idd/LGIdd/transport/lgmp/CIVSHMEM.cpp
+index 9a68491e..310974be 100644
+--- a/idd/LGIdd/transport/lgmp/CIVSHMEM.cpp
++++ b/idd/LGIdd/transport/lgmp/CIVSHMEM.cpp
+@@ -28,7 +28,8 @@
+ #include "CDebug.h"
+ #include "ivshmem/ivshmem.h"
+ 
+-CIVSHMEM::CIVSHMEM()
++CIVSHMEM::CIVSHMEM(DWORD offset) :
++  m_offset(offset)
+ {
+ }
+ 
+@@ -107,7 +108,9 @@ bool CIVSHMEM::Init()
+     if (RegQueryValueExA(hkeyLG, "shmDevice", nullptr, &dataType, (BYTE*)&shmDevice, &dataSize) != ERROR_SUCCESS ||
+         dataType != REG_DWORD)
+       shmDevice = 0;
++    RegCloseKey(hkeyLG);
+   }
++  shmDevice += m_offset;
+ 
+   DWORD i = 0;
+   for (auto it = m_devices.begin(); it != m_devices.end(); ++it, ++i)
+@@ -123,12 +126,12 @@ bool CIVSHMEM::Init()
+ 
+   if (!device)
+   {
+-    DEBUG_ERROR("Failed to match a shmDevice");
++    DEBUG_ERROR("Failed to match shmDevice %u", shmDevice);
+     SetupDiDestroyDeviceInfoList(devInfoSet);
+     return false;
+   }
+ 
+-  if (SetupDiEnumDeviceInterfaces(devInfoSet, &devInfoData, &GUID_DEVINTERFACE_IVSHMEM, 0, &devInterfaceData) == FALSE)
++  if (SetupDiEnumDeviceInterfaces(devInfoSet, &device->devInfoData, &GUID_DEVINTERFACE_IVSHMEM, 0, &devInterfaceData) == FALSE)
+   {
+     DEBUG_ERROR_HR(GetLastError(), "SetupDiEnumDeviceInterfaces");
+     SetupDiDestroyDeviceInfoList(devInfoSet);
+diff --git a/idd/LGIdd/transport/lgmp/CIVSHMEM.h b/idd/LGIdd/transport/lgmp/CIVSHMEM.h
+index f42c928a..071e3da7 100644
+--- a/idd/LGIdd/transport/lgmp/CIVSHMEM.h
++++ b/idd/LGIdd/transport/lgmp/CIVSHMEM.h
+@@ -39,9 +39,12 @@ private:
+   HANDLE m_handle = INVALID_HANDLE_VALUE;
+   size_t m_size   = 0;
+   void * m_mem    = nullptr;
++  DWORD  m_offset = 0;
+ 
+ public:
+-  CIVSHMEM();
++  // offset selects the device relative to the global shmDevice setting so
++  // each virtual monitor can use its own IVSHMEM device.
++  explicit CIVSHMEM(DWORD offset = 0);
+   ~CIVSHMEM();
+ 
+   bool Init();
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+index 00accb3f..30c1100c 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
++++ b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+@@ -25,6 +25,9 @@
+ #include <LGProtocol/KVMFR.h>
+ #include <LGProtocol/KVMFRRecovery.h>
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ static bool TranslateFrameScheduleFlags(
+   uint32_t source, uint32_t& destination)
+ {
+@@ -63,8 +66,18 @@ static const FrameProfile FRAME_PROFILES[] =
+   },
+ };
+ 
++// "shmOffset=N" selects IVSHMEM device (shmDevice + N); see CreateTransport.
++static DWORD ParseShmOffset(const std::wstring& settings)
++{
++  static const wchar_t KEY[] = L"shmOffset=";
++  if (settings.compare(0, ARRAYSIZE(KEY) - 1, KEY) != 0)
++    return 0;
++  return wcstoul(settings.c_str() + ARRAYSIZE(KEY) - 1, nullptr, 10);
++}
++
+ CLGMPTransport::CLGMPTransport(const TransportInstance& config) :
+   m_config(config),
++  m_ivshmem(ParseShmOffset(config.settings)),
+   m_control(m_host),
+   m_frames(m_host, m_ivshmem),
+   m_input(m_host),
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index fab98a16..afa82400 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -860,8 +860,16 @@ bool CPipeClient::EnsureOnlyDisplayLocked(uint32_t * error, bool logResult)
+     return false;
+   }
+ 
+-  // The only active display is necessarily the primary display.
+-  if (displays.size() == 1)
++  // With no other display active, an LG display is necessarily primary.
++  // (Several LG displays are possible when the IDD has extra monitors.)
++  bool onlyLG = true;
++  for (const DisplayState& display : displays)
++    if (!display.isLG)
++    {
++      onlyLG = false;
++      break;
++    }
++  if (onlyLG)
+     return true;
+ 
+   for (unsigned int attempt = 0; attempt < 3; ++attempt)
+@@ -898,77 +906,113 @@ bool CPipeClient::EnsureOnlyDisplayLocked(uint32_t * error, bool logResult)
+     paths.resize(pathCount);
+     modes.resize(modeCount);
+ 
+-    for (size_t i = 0; i < paths.size(); ++i)
+-    {
+-      DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
+-      sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+-      sourceName.header.size = sizeof(sourceName);
+-      sourceName.header.adapterId = paths[i].sourceInfo.adapterId;
+-      sourceName.header.id = paths[i].sourceInfo.id;
++    // Keep every active LG path and drop the rest. The first LG display
++    // (pass 0) becomes primary at the origin; any further LG displays are
++    // laid out to its right in path order.
++    std::vector<DISPLAYCONFIG_PATH_INFO> selectedPaths;
++    std::vector<DISPLAYCONFIG_MODE_INFO> selectedModes;
++    std::vector<UINT32> sourceRemap(modes.size(),
++      DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
++    INT32 nextX = 0;
++    for (int pass = 0; pass < 2; ++pass)
++      for (size_t i = 0; i < paths.size(); ++i)
++      {
++        DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName = {};
++        sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++        sourceName.header.size = sizeof(sourceName);
++        sourceName.header.adapterId = paths[i].sourceInfo.adapterId;
++        sourceName.header.id = paths[i].sourceInfo.id;
++
++        result = DisplayConfigGetDeviceInfo(&sourceName.header);
++        if (result != ERROR_SUCCESS)
++          continue;
+ 
+-      result = DisplayConfigGetDeviceInfo(&sourceName.header);
+-      if (result != ERROR_SUCCESS)
+-        continue;
++        const bool primary = _tcsicmp(sourceName.viewGdiDeviceName,
++          displays[lgIndex].device.DeviceName) == 0;
++        if (primary != (pass == 0))
++          continue;
+ 
+-      if (_tcsicmp(sourceName.viewGdiDeviceName,
+-        displays[lgIndex].device.DeviceName) != 0)
+-        continue;
++        bool isLG = primary;
++        for (const DisplayState& display : displays)
++          if (display.isLG && _tcsicmp(sourceName.viewGdiDeviceName,
++                display.device.DeviceName) == 0)
++          {
++            isLG = true;
++            break;
++          }
++        if (!isLG)
++          continue;
+ 
+-      const UINT32 sourceModeIndex = paths[i].sourceInfo.modeInfoIdx;
+-      const UINT32 targetModeIndex = paths[i].targetInfo.modeInfoIdx;
+-      if (sourceModeIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+-        sourceModeIndex >= modes.size() ||
+-        targetModeIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+-        targetModeIndex >= modes.size() ||
+-        modes[sourceModeIndex].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+-        modes[targetModeIndex].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+-      {
+-        if (error)
+-          *error = ERROR_INVALID_DATA;
+-        if (logResult)
+-          DEBUG_ERROR("Looking Glass display path has invalid mode indices");
+-        return false;
+-      }
++        const UINT32 sourceModeIndex = paths[i].sourceInfo.modeInfoIdx;
++        const UINT32 targetModeIndex = paths[i].targetInfo.modeInfoIdx;
++        if (sourceModeIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
++          sourceModeIndex >= modes.size() ||
++          targetModeIndex == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
++          targetModeIndex >= modes.size() ||
++          modes[sourceModeIndex].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
++          modes[targetModeIndex].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
++        {
++          if (error)
++            *error = ERROR_INVALID_DATA;
++          if (logResult)
++            DEBUG_ERROR("Looking Glass display path has invalid mode indices");
++          return false;
++        }
+ 
+-      DISPLAYCONFIG_PATH_INFO path = paths[i];
+-      DISPLAYCONFIG_MODE_INFO selectedModes[2] = {
+-        modes[sourceModeIndex], modes[targetModeIndex]
+-      };
+-
+-      selectedModes[0].sourceMode.position.x = 0;
+-      selectedModes[0].sourceMode.position.y = 0;
+-      path.sourceInfo.modeInfoIdx = 0;
+-      path.targetInfo.modeInfoIdx = 1;
+-      path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+-
+-      // Keep a bootable physical-display topology in the persistence
+-      // database. Persisting an LG-only topology creates a dependency cycle
+-      // on Windows 10 at the next boot: IddCx waits for display topology
+-      // initialization while the saved topology waits for this IDD adapter.
+-      // The helper reapplies this temporary topology on startup, display
+-      // changes and periodically, so it remains enforced for the session.
+-      result = SetDisplayConfig(1, &path, 2, selectedModes,
+-        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+-      if (result != ERROR_SUCCESS)
+-      {
+-        if (error)
+-          *error = static_cast<uint32_t>(result);
+-        if (logResult)
+-          DEBUG_ERROR("Failed to apply the LG-only display topology (%ld)",
+-            result);
+-        return false;
++        DISPLAYCONFIG_PATH_INFO path = paths[i];
++
++        // A cloned source is shared by several paths; emit its mode once.
++        if (sourceRemap[sourceModeIndex] == DISPLAYCONFIG_PATH_MODE_IDX_INVALID)
++        {
++          DISPLAYCONFIG_MODE_INFO sourceMode = modes[sourceModeIndex];
++          sourceMode.sourceMode.position.x = nextX;
++          sourceMode.sourceMode.position.y = 0;
++          nextX += static_cast<INT32>(sourceMode.sourceMode.width);
++          sourceRemap[sourceModeIndex] =
++            static_cast<UINT32>(selectedModes.size());
++          selectedModes.push_back(sourceMode);
++        }
++
++        path.sourceInfo.modeInfoIdx = sourceRemap[sourceModeIndex];
++        path.targetInfo.modeInfoIdx =
++          static_cast<UINT32>(selectedModes.size());
++        selectedModes.push_back(modes[targetModeIndex]);
++        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
++        selectedPaths.push_back(path);
+       }
+ 
++    if (selectedPaths.empty())
++    {
++      if (error)
++        *error = ERROR_NOT_FOUND;
+       if (logResult)
+-        DEBUG_INFO("Looking Glass display set as the only active display");
+-      return true;
++        DEBUG_ERROR("Looking Glass display configuration path not found");
++      return false;
++    }
++
++    // Keep a bootable physical-display topology in the persistence
++    // database. Persisting an LG-only topology creates a dependency cycle
++    // on Windows 10 at the next boot: IddCx waits for display topology
++    // initialization while the saved topology waits for this IDD adapter.
++    // The helper reapplies this temporary topology on startup, display
++    // changes and periodically, so it remains enforced for the session.
++    result = SetDisplayConfig(
++      static_cast<UINT32>(selectedPaths.size()), selectedPaths.data(),
++      static_cast<UINT32>(selectedModes.size()), selectedModes.data(),
++      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
++    if (result != ERROR_SUCCESS)
++    {
++      if (error)
++        *error = static_cast<uint32_t>(result);
++      if (logResult)
++        DEBUG_ERROR("Failed to apply the LG-only display topology (%ld)",
++          result);
++      return false;
+     }
+ 
+-    if (error)
+-      *error = ERROR_NOT_FOUND;
+     if (logResult)
+-      DEBUG_ERROR("Looking Glass display configuration path not found");
+-    return false;
++      DEBUG_INFO("Looking Glass display set as the only active display");
++    return true;
+   }
+ 
+   if (error)

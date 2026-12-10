@@ -1,0 +1,13 @@
+diff --git a/idd/LGIddInstall/LGIddInstall.c b/idd/LGIddInstall/LGIddInstall.c
+index 347b9d6d..e61c4b54 100644
+--- a/idd/LGIddInstall/LGIddInstall.c
++++ b/idd/LGIddInstall/LGIddInstall.c
+@@ -515,7 +515,7 @@ bool findDevice(const DeviceDesc *device, DEVICE_FOUND_PROC procFound, void *pCo
+ 
+     bool found = false;
+ 
+-    for (LPWSTR lpHwId = lpBuffer; *lpHwId; lpHwId += wcslen(lpBuffer) + 1)
++    for (LPWSTR lpHwId = lpBuffer; *lpHwId; lpHwId += wcslen(lpHwId) + 1)
+     {
+       if (!lstrcmpiW(lpHwId, device->hardwareId))
+       {

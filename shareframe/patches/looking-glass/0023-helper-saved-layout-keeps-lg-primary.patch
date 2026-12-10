@@ -1,0 +1,97 @@
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index 43789a37..8f0e4524 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -600,6 +600,80 @@ namespace
+     return true;
+   }
+ 
++  // Windows re-applies its saved layout after an exclusive full-screen exit
++  // (and at boot). The helper's LG-only layout is temporary (an LG-only
++  // saved layout can deadlock Windows 10's boot, see below), so with a
++  // physical display primary in the saved one, windows and Direct3D 9Ex's
++  // default adapter moved to that display until the LG-only layout came
++  // back. The saved layout keeps a physical display (bootable) but an LG
++  // display primary: true when it already is like that, or can't be read.
++  bool SavedLayoutKeepsLGPrimary()
++  {
++    UINT32 pathCount = 0;
++    UINT32 modeCount = 0;
++    if (GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &pathCount,
++          &modeCount) != ERROR_SUCCESS)
++      return true;
++
++    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
++    DISPLAYCONFIG_TOPOLOGY_ID topology = {};
++    if (QueryDisplayConfig(QDC_DATABASE_CURRENT, &pathCount, paths.data(),
++          &modeCount, modes.data(), &topology) != ERROR_SUCCESS)
++      return true;
++
++    bool lgPrimary = false;
++    bool physical = false;
++    for (UINT32 i = 0; i < pathCount; ++i)
++    {
++      const bool lg = IsLGPath(paths[i]);
++      physical = physical || !lg;
++      const UINT32 index = paths[i].sourceInfo.modeInfoIdx;
++      if (lg && index < modeCount &&
++          modes[index].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
++          modes[index].sourceMode.position.x == 0 &&
++          modes[index].sourceMode.position.y == 0)
++        lgPrimary = true;
++    }
++    return lgPrimary && physical;
++  }
++
++  // Saves the active layout (LG and physical displays) with the LG displays
++  // first from the origin, the others to their right
++  void SaveLGPrimaryLayout(std::vector<DISPLAYCONFIG_PATH_INFO> paths,
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes, bool logResult)
++  {
++    std::vector<bool> placed(modes.size(), false);
++    INT32 x = 0;
++    for (int pass = 0; pass < 2; ++pass)
++      for (const DISPLAYCONFIG_PATH_INFO& path : paths)
++      {
++        const UINT32 index = path.sourceInfo.modeInfoIdx;
++        if (IsLGPath(path) != (pass == 0) || index >= modes.size() ||
++            placed[index] ||
++            modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
++          continue;
++        placed[index] = true;
++        modes[index].sourceMode.position.x = x;
++        modes[index].sourceMode.position.y = 0;
++        x += static_cast<INT32>(modes[index].sourceMode.width);
++      }
++
++    const LONG result = SetDisplayConfig(
++      static_cast<UINT32>(paths.size()), paths.data(),
++      static_cast<UINT32>(modes.size()), modes.data(),
++      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE |
++      SDC_ALLOW_CHANGES);
++    if (logResult)
++    {
++      if (result == ERROR_SUCCESS)
++        DEBUG_INFO("Saved display layout: Looking Glass primary");
++      else
++        DEBUG_WARN("Failed to save a Looking Glass primary layout (%ld)",
++          result);
++    }
++  }
++
+   uint32_t ActivateFallbackDisplay()
+   {
+     return ActivateDisplay(false);
+@@ -1172,6 +1246,11 @@ bool CPipeClient::EnsureOnlyDisplayLocked(uint32_t * error, bool logResult)
+     paths.resize(pathCount);
+     modes.resize(modeCount);
+ 
++    // Another display is active next to LG: Windows applied its saved
++    // layout. Make that one keep an LG display primary (once).
++    if (!SavedLayoutKeepsLGPrimary())
++      SaveLGPrimaryLayout(paths, modes, logResult);
++
+     // Keep every active LG path and drop the rest. The first LG display
+     // (pass 0) becomes primary at the origin; any further LG displays are
+     // laid out to its right in path order.

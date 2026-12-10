@@ -1,0 +1,96 @@
+diff --git a/client/X11/xf_event.c b/client/X11/xf_event.c
+index d2ab35d7c..a49445663 100644
+--- a/client/X11/xf_event.c
++++ b/client/X11/xf_event.c
+@@ -404,6 +404,56 @@ static BOOL xf_event_VisibilityNotify(xfContext* xfc, const XVisibilityEvent* ev
+ 	return TRUE;
+ }
+ 
++/* RemoteApp windows have no window-manager frame, and the only edge Windows leaves us to grab
++ * is its 1 px border. Like the window manager's own frame, a band along the inside of the edge
++ * shows a resize cursor and hands a press to the window manager, which resizes the window; each
++ * size reaches the server as it changes (ConfigureNotify, no local move in progress). */
++#define XF_RAIL_EDGE_PX 5
++
++static int xf_rail_edge(const xfAppWindow* w, int x, int y)
++{
++	if (!w || w->decorations || w->is_transient || w->override_redirect ||
++	    !(w->dwStyle & WS_THICKFRAME) || w->maxVert || w->maxHorz || w->minimized)
++		return -1;
++	const BOOL top = y < XF_RAIL_EDGE_PX;
++	const BOOL bottom = y >= w->height - XF_RAIL_EDGE_PX;
++	const BOOL left = x < XF_RAIL_EDGE_PX;
++	const BOOL right = x >= w->width - XF_RAIL_EDGE_PX;
++	if (top)
++		return left ? NET_WM_MOVERESIZE_SIZE_TOPLEFT
++		            : (right ? NET_WM_MOVERESIZE_SIZE_TOPRIGHT : NET_WM_MOVERESIZE_SIZE_TOP);
++	if (bottom)
++		return left ? NET_WM_MOVERESIZE_SIZE_BOTTOMLEFT
++		            : (right ? NET_WM_MOVERESIZE_SIZE_BOTTOMRIGHT : NET_WM_MOVERESIZE_SIZE_BOTTOM);
++	if (left)
++		return NET_WM_MOVERESIZE_SIZE_LEFT;
++	if (right)
++		return NET_WM_MOVERESIZE_SIZE_RIGHT;
++	return -1;
++}
++
++/* Shows the resize cursor for edge (or the server's cursor again for -1). Returns TRUE on an edge. */
++static BOOL xf_rail_edge_cursor(xfContext* xfc, Window window, int edge)
++{
++	/* X font cursors in NET_WM_MOVERESIZE_SIZE_* order */
++	static const unsigned int shapes[] = { 134, 138, 136, 96, 14, 16, 12, 70 };
++	static Cursor cursors[ARRAYSIZE(shapes)];
++	static int shown = -1;
++
++	if (edge == shown)
++		return edge >= 0;
++	shown = edge;
++	if (edge < 0)
++	{
++		XDefineCursor(xfc->display, window, xfc->pointer ? xfc->pointer->cursor : None);
++		return FALSE;
++	}
++	if (!cursors[edge])
++		cursors[edge] = XCreateFontCursor(xfc->display, shapes[edge]);
++	XDefineCursor(xfc->display, window, cursors[edge]);
++	return TRUE;
++}
++
+ BOOL xf_generic_MotionNotify_(xfContext* xfc, int x, int y, Window window, BOOL app,
+                               const char* file, const char* fkt, size_t line)
+ {
+@@ -421,9 +471,12 @@ BOOL xf_generic_MotionNotify_(xfContext* xfc, int x, int y, Window window, BOOL
+ 	{
+ 		/* make sure window exists */
+ 		xfAppWindow* appWindow = xf_AppWindowFromX11Window(xfc, window, TRUE);
++		const int edge = xf_rail_edge(appWindow, x, y);
+ 		xf_rail_return_window(appWindow, FALSE, TRUE);
+ 		if (!appWindow)
+ 			return TRUE;
++		if (xf_rail_edge_cursor(xfc, window, edge))
++			return TRUE; /* the band is ours: Windows would put its own cursor back */
+ 
+ 		/* Translate to desktop coordinates */
+ 		XTranslateCoordinates(xfc->display, window, RootWindowOfScreen(xfc->screen), x, y, &x, &y,
+@@ -533,6 +586,7 @@ BOOL xf_generic_ButtonEvent_(xfContext* xfc, int x, int y, int button, Window wi
+ 			{
+ 				/* make sure window exists */
+ 				xfAppWindow* appWindow = xf_AppWindowFromX11Window(xfc, window, FALSE);
++				const int edge = (down && (flags & PTR_FLAGS_BUTTON1)) ? xf_rail_edge(appWindow, x, y) : -1;
+ 				xf_rail_return_window(appWindow, FALSE, FALSE);
+ 				if (!appWindow)
+ 					return TRUE;
+@@ -540,6 +594,13 @@ BOOL xf_generic_ButtonEvent_(xfContext* xfc, int x, int y, int button, Window wi
+ 				/* Translate to desktop coordinates */
+ 				XTranslateCoordinates(xfc->display, window, RootWindowOfScreen(xfc->screen), x, y,
+ 				                      &x, &y, &childWindow);
++				if (edge >= 0)
++				{
++					/* A press in the edge band: the window manager resizes, Windows never sees it. */
++					xf_ungrab(xfc);
++					xf_SendClientEvent(xfc, window, xfc->NET_WM_MOVERESIZE, 5, x, y, edge, 1, 1);
++					return TRUE;
++				}
+ 			}
+ 
+ 			xf_event_adjust_coordinates(xfc, &x, &y);

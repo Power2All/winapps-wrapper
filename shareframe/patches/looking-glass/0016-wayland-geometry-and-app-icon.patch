@@ -1,0 +1,137 @@
+diff --git a/client/displayservers/Wayland/desktops/xdg/xdg.c b/client/displayservers/Wayland/desktops/xdg/xdg.c
+index 9589741d..e756f52d 100644
+--- a/client/displayservers/Wayland/desktops/xdg/xdg.c
++++ b/client/displayservers/Wayland/desktops/xdg/xdg.c
+@@ -52,6 +52,7 @@ typedef struct XDGState
+   bool floating;
+   bool maximized;
+   bool resizable;
++  bool geometrySet;
+   int displayFd;
+ }
+ XDGState;
+@@ -210,6 +211,13 @@ static void xdg_shellAckConfigureIfNeeded(void)
+ {
+   if (state.resizeSerial)
+   {
++    // Once set (shellResize), the window geometry stays until set again: it
++    // must follow every configured size too, or the compositor keeps the old
++    // one (a drag-resize snaps back when it ends, a maximized window is
++    // restored at that size).
++    if (state.geometrySet)
++      xdg_surface_set_window_geometry(state.surface, 0, 0,
++          state.width, state.height);
+     xdg_surface_ack_configure(state.surface, state.resizeSerial);
+     state.resizeSerial = 0;
+   }
+@@ -258,6 +266,7 @@ static void xdg_shellResize(int w, int h)
+   state.width  = w;
+   state.height = h;
+   xdg_surface_set_window_geometry(state.surface, 0, 0, w, h);
++  state.geometrySet = true;
+ 
+   waylandNeedsResize();
+ }
+diff --git a/client/displayservers/Wayland/icon.c b/client/displayservers/Wayland/icon.c
+index 3fbeeed9..c9914ab4 100644
+--- a/client/displayservers/Wayland/icon.c
++++ b/client/displayservers/Wayland/icon.c
+@@ -25,11 +25,15 @@
+ #include <string.h>
+ 
+ #include <errno.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <wayland-client.h>
+ 
+ #include "common/debug.h"
++#include "common/option.h"
+ #include "resources/icondata.h"
+ 
+ static const uint32_t iconPixels[] = { LG_ICON_PIXELS };
+@@ -39,12 +43,38 @@ bool waylandIconInit(void)
+   if (!wlWm.iconManager || !wlWm.xdgToplevel || !wlWm.shm)
+     return true; // not an error, just no support
+ 
+-  // Create shared memory buffer for the icon
++  // win:icon (the app's own, from the launcher) or Looking Glass'
++  const void * pixels = iconPixels;
++  int iconW = LG_ICON_WIDTH, iconH = LG_ICON_HEIGHT;
+   size_t dataSize = sizeof(iconPixels);
++  void * custom = NULL;
++  const char * path = option_get_string("win", "icon");
++  if (path && *path)
++  {
++    FILE * f = fopen(path, "rb");
++    long n = -1;
++    if (f && !fseek(f, 0, SEEK_END) && (n = ftell(f)) > 0)
++      rewind(f);
++    const int w = n > 0 ? (int)lround(sqrt(n / 4.0)) : 0;
++    if (w >= 16 && w <= 512 && (long)w * w * 4 == n &&
++        (custom = malloc(n)) && fread(custom, 1, n, f) == (size_t)n)
++    {
++      pixels   = custom;
++      iconW    = iconH = w;
++      dataSize = n;
++    }
++    else
++      DEBUG_WARN("win:icon %s is not a square ARGB8888 image", path);
++    if (f)
++      fclose(f);
++  }
++
++  // Create shared memory buffer for the icon
+   int fd = memfd_create("lg-icon", 0);
+   if (fd < 0)
+   {
+     DEBUG_ERROR("Failed to create icon shared memory: %d", errno);
++    free(custom);
+     return true; // not fatal
+   }
+ 
+@@ -64,12 +94,12 @@ bool waylandIconInit(void)
+     goto fail;
+   }
+ 
+-  memcpy(shm_data, iconPixels, dataSize);
++  memcpy(shm_data, pixels, dataSize);
+   munmap(shm_data, dataSize);
+ 
+   struct wl_shm_pool * pool = wl_shm_create_pool(wlWm.shm, fd, (int32_t)dataSize);
+-  buffer = wl_shm_pool_create_buffer(pool, 0, LG_ICON_WIDTH, LG_ICON_HEIGHT,
+-      LG_ICON_WIDTH * 4, WL_SHM_FORMAT_ARGB8888);
++  buffer = wl_shm_pool_create_buffer(pool, 0, iconW, iconH,
++      iconW * 4, WL_SHM_FORMAT_ARGB8888);
+   wl_shm_pool_destroy(pool);
+ 
+   if (!buffer)
+@@ -98,6 +128,7 @@ fail:
+   if (buffer)
+     wl_buffer_destroy(buffer);
+   close(fd);
++  free(custom);
+ 
+   return true; // not fatal even if failed
+ }
+diff --git a/client/src/config.c b/client/src/config.c
+index ad6a6e81..e79021f1 100644
+--- a/client/src/config.c
++++ b/client/src/config.c
+@@ -114,6 +114,14 @@ static struct Option options[] =
+     .type           = OPTION_TYPE_STRING,
+     .value.x_string = "looking-glass-client"
+   },
++  {
++    .module         = "win",
++    .name           = "icon",
++    .description    = "The window icon: a file of square ARGB8888 pixels "
++                      "(premultiplied, w*w*4 bytes; Wayland only)",
++    .type           = OPTION_TYPE_STRING,
++    .value.x_string = NULL
++  },
+   {
+     .module         = "win",
+     .name           = "position",

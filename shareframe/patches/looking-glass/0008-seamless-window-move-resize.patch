@@ -1,0 +1,777 @@
+diff --git a/client/displayservers/Wayland/desktops/libdecor/libdecor.c b/client/displayservers/Wayland/desktops/libdecor/libdecor.c
+index 65fcf499..4437c057 100644
+--- a/client/displayservers/Wayland/desktops/libdecor/libdecor.c
++++ b/client/displayservers/Wayland/desktops/libdecor/libdecor.c
+@@ -207,6 +207,16 @@ static void libdecor_minimize(void)
+   libdecor_frame_set_minimized(state.libdecorFrame);
+ }
+ 
++static void libdecor_moveResize(struct wl_seat * seat, uint32_t serial,
++    uint32_t kind)
++{
++  if (kind == 0x10)
++    libdecor_frame_move(state.libdecorFrame, seat, serial);
++  else
++    libdecor_frame_resize(state.libdecorFrame, seat, serial,
++        (enum libdecor_resize_edge)kind);
++}
++
+ static void libdecor_shellResize(int w, int h)
+ {
+   if (!libdecor_frame_is_floating(state.libdecorFrame))
+@@ -282,6 +292,7 @@ WL_DesktopOps WLD_libdecor =
+   .setFullscreen             = libdecor_setFullscreen,
+   .getFullscreen             = libdecor_getFullscreen,
+   .minimize                  = libdecor_minimize,
++  .moveResize                = libdecor_moveResize,
+   .shellResize               = libdecor_shellResize,
+   .setSize                   = libdecor_setSize,
+   .getSize                   = libdecor_getSize,
+diff --git a/client/displayservers/Wayland/desktops/xdg/xdg.c b/client/displayservers/Wayland/desktops/xdg/xdg.c
+index 550a33b5..fdc381c0 100644
+--- a/client/displayservers/Wayland/desktops/xdg/xdg.c
++++ b/client/displayservers/Wayland/desktops/xdg/xdg.c
+@@ -212,6 +212,15 @@ static void xdg_minimize(void)
+   xdg_toplevel_set_minimized(state.toplevel);
+ }
+ 
++static void xdg_moveResize(struct wl_seat * seat, uint32_t serial,
++    uint32_t kind)
++{
++  if (kind == 0x10)
++    xdg_toplevel_move(state.toplevel, seat, serial);
++  else
++    xdg_toplevel_resize(state.toplevel, seat, serial, kind);
++}
++
+ static void xdg_shellResize(int w, int h)
+ {
+   if (!state.floating || !state.resizable)
+@@ -324,6 +333,7 @@ WL_DesktopOps WLD_xdg =
+   .setFullscreen             = xdg_setFullscreen,
+   .getFullscreen             = xdg_getFullscreen,
+   .minimize                  = xdg_minimize,
++  .moveResize                = xdg_moveResize,
+   .shellResize               = xdg_shellResize,
+   .setSize                   = xdg_setSize,
+   .getSize                   = xdg_getSize,
+diff --git a/client/displayservers/Wayland/input.c b/client/displayservers/Wayland/input.c
+index 96c1e900..e744e7c7 100644
+--- a/client/displayservers/Wayland/input.c
++++ b/client/displayservers/Wayland/input.c
+@@ -193,6 +193,8 @@ static void pointerAxisHandler(void * data, struct wl_pointer * pointer,
+ static void pointerButtonHandler(void *data, struct wl_pointer *pointer,
+     uint32_t serial, uint32_t time, uint32_t button, uint32_t stateW)
+ {
++  if (stateW == WL_POINTER_BUTTON_STATE_PRESSED)
++    wlWm.pointerButtonSerial = serial;
+   wlInputPointerButton(&wlWm.input, button,
+       stateW == WL_POINTER_BUTTON_STATE_PRESSED);
+ }
+diff --git a/client/displayservers/Wayland/interface/desktop.h b/client/displayservers/Wayland/interface/desktop.h
+index 81b7fd63..f9ba668d 100644
+--- a/client/displayservers/Wayland/interface/desktop.h
++++ b/client/displayservers/Wayland/interface/desktop.h
+@@ -45,6 +45,10 @@ typedef struct WL_DesktopOps
+ 
+   void (*minimize)(void);
+ 
++  // an interactive move (kind 0x10) or resize (xdg resize_edge bits) from the
++  // press with this serial
++  void (*moveResize)(struct wl_seat * seat, uint32_t serial, uint32_t kind);
++
+   void (*shellResize)(int w, int h);
+ 
+   void (*setSize)(int w, int h);
+diff --git a/client/displayservers/Wayland/wayland.c b/client/displayservers/Wayland/wayland.c
+index 43b337aa..568932d5 100644
+--- a/client/displayservers/Wayland/wayland.c
++++ b/client/displayservers/Wayland/wayland.c
+@@ -303,6 +303,15 @@ static void waylandMinimize(void)
+   wlWm.desktop->minimize();
+ }
+ 
++static void waylandBeginMoveResize(uint32_t kind)
++{
++  if (wlWm.desktop->moveResize && wlWm.seat)
++  {
++    wlWm.desktop->moveResize(wlWm.seat, wlWm.pointerButtonSerial, kind);
++    wl_display_flush(wlWm.display);
++  }
++}
++
+ static bool waylandHDRCallback(const void * rendererFormat)
+ {
+   if (!wlWm.colorManager)
+@@ -370,6 +379,7 @@ struct LG_DisplayServerOps LGDS_Wayland =
+   .setFullscreen       = waylandSetFullscreen,
+   .getFullscreen       = waylandGetFullscreen,
+   .minimize            = waylandMinimize,
++  .beginMoveResize     = waylandBeginMoveResize,
+ 
+   .setHDRImageDesc = waylandHDRCallback,
+ 
+diff --git a/client/displayservers/Wayland/wayland.h b/client/displayservers/Wayland/wayland.h
+index d5609a87..59e4a74f 100644
+--- a/client/displayservers/Wayland/wayland.h
++++ b/client/displayservers/Wayland/wayland.h
+@@ -206,6 +206,7 @@ struct WaylandDSState
+   bool captureRequested;
+   bool showPointer;
+   uint32_t pointerEnterSerial;
++  uint32_t pointerButtonSerial; // the last press: starts a window manager drag
+ 
+   struct zwp_idle_inhibit_manager_v1 * idleInhibitManager;
+   struct zwp_idle_inhibitor_v1 * idleInhibitor;
+diff --git a/client/include/interface/displayserver.h b/client/include/interface/displayserver.h
+index 7890ea5b..a71d8670 100644
+--- a/client/include/interface/displayserver.h
++++ b/client/include/interface/displayserver.h
+@@ -251,6 +251,11 @@ struct LG_DisplayServerOps
+   void (*setFullscreen)(bool fs);
+   void (*minimize)(void);
+ 
++  /* Hand a drag that started in the guest (its title bar or an edge) to the
++   * window manager: kind is LG_MOVESIZE_MOVE or xdg_toplevel resize_edge bits
++   * (1 top, 2 bottom, 4 left, 8 right). Optional, may be NULL. */
++  void (*beginMoveResize)(uint32_t kind);
++
+   /* HDR color management - set display image description.
+    * Optional, if not supported set to NULL.
+    * Returns true on success, false if the description could not be applied
+diff --git a/client/include/interface/transport.h b/client/include/interface/transport.h
+index 78f451b3..75fbb96f 100644
+--- a/client/include/interface/transport.h
++++ b/client/include/interface/transport.h
+@@ -360,6 +360,9 @@ enum
+   LG_TRANSPORT_POINTER_SHAPE           = 0x4,
+   LG_TRANSPORT_POINTER_COLOR_TRANSFORM = 0x8,
+   LG_TRANSPORT_POINTER_VISIBLE_VALID   = 0x10,
++  /* The guest started moving or resizing a window on this monitor: x is the
++   * kind (LG_MOVESIZE_MOVE or resize edge bits), nothing else is valid */
++  LG_TRANSPORT_POINTER_MOVESIZE        = 0x20,
+ };
+ 
+ typedef uint32_t LG_TransportPointerFlags;
+diff --git a/client/src/app.c b/client/src/app.c
+index f79403dc..ce1d7377 100644
+--- a/client/src/app.c
++++ b/client/src/app.c
+@@ -22,6 +22,7 @@
+ 
+ #include "main.h"
+ #include "core.h"
++#include "common/time.h"
+ #include "util.h"
+ #include "render_queue.h"
+ #include "evdev.h"
+@@ -381,6 +382,12 @@ static int mapInputToImGuiButton(uint32_t button)
+ void app_handleButtonPressInternal(int button)
+ {
+   g_cursor.buttons |= (1U << button);
++  if (button == 1)
++  {
++    g_cursor.pressPos  = g_cursor.pos;
++    g_cursor.pressTime = microtime();
++    atomic_store(&g_cursor.moveSize, 0);
++  }
+   app_updateMouseButtons();
+ 
+   MTRACE("button down=%d buttons=%u inView=%d grab=%d",
+@@ -411,6 +418,11 @@ void app_handleButtonPress(int button)
+ void app_handleButtonReleaseInternal(int button)
+ {
+   g_cursor.buttons &= ~(1U << button);
++  if (button == 1)
++  {
++    g_cursor.pressTime = 0;
++    atomic_store(&g_cursor.moveSize, 0);
++  }
+   app_updateMouseButtons();
+ 
+   MTRACE("button up=%d buttons=%u inView=%d grab=%d",
+diff --git a/client/src/core.c b/client/src/core.c
+index b4ca858f..241974d6 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -21,6 +21,7 @@
+ #include "core.h"
+ #include "main.h"
+ #include "app.h"
++#include "app_internal.h"
+ #include "util.h"
+ #include "kb.h"
+ #include "message.h"
+@@ -779,8 +780,42 @@ void core_handleMouseAbsolute(void)
+   handleMouseAbsolute(inputEnabled, absolute);
+ }
+ 
++// Seamless windows: a press stays Windows' until the pointer
++// moves this far with the button down (a click, or a double click on the title
++// bar to maximize, keeps working there).
++#define MOVESIZE_DRAG_PX 4.0
++
++void core_handleGuestMoveSize(uint32_t kind)
++{
++  // Only for a drag of the left button that went down in this window
++  // recently: a keyboard move (Alt+Space) or a stale event is Windows' own.
++  if (!g_state.ds->beginMoveResize || !(g_cursor.buttons & (1U << 1)) ||
++      !g_cursor.pressTime || microtime() - g_cursor.pressTime > 2000000)
++    return;
++  atomic_store(&g_cursor.moveSize, kind);
++}
++
++static bool handleMoveSizeDrag(double x, double y)
++{
++  const uint32_t kind = atomic_load(&g_cursor.moveSize);
++  if (!kind || fabs(x - g_cursor.pressPos.x) +
++      fabs(y - g_cursor.pressPos.y) < MOVESIZE_DRAG_PX)
++    return false;
++
++  atomic_store(&g_cursor.moveSize, 0);
++  g_cursor.pressTime = 0;
++  // Windows' move loop ends where it is: the button comes up there. The
++  // window manager then moves or resizes this window from the press.
++  app_handleButtonReleaseInternal(1);
++  g_state.ds->beginMoveResize(kind);
++  return true;
++}
++
+ void core_handleMousePosition(double x, double y)
+ {
++  if (handleMoveSizeDrag(x, y))
++    return;
++
+   bool allowPrediction = g_cursor.motionValid && !g_cursor.realign;
+   const double ex = allowPrediction ? x - g_cursor.pos.x : 0.0;
+   const double ey = allowPrediction ? y - g_cursor.pos.y : 0.0;
+diff --git a/client/src/core.h b/client/src/core.h
+index 1a299189..40ce31a4 100644
+--- a/client/src/core.h
++++ b/client/src/core.h
+@@ -22,6 +22,7 @@
+ #define _H_LG_CORE_
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ 
+ bool core_inputEnabled(void);
+ void core_updateKeyboardLEDsSync(void);
+@@ -40,6 +41,9 @@ bool core_startVideoThreads(void);
+ void core_stopVideoThreads(void);
+ void core_handleGuestMouseUpdate(void);
+ void core_handleMouseAbsolute(void);
++// The guest started moving or resizing a window from where the left button
++// went down: the window manager takes the drag once the pointer moves.
++void core_handleGuestMoveSize(uint32_t kind);
+ void core_handleMousePosition(double x, double y);
+ void core_handleMouseGrabbed(double ex, double ey);
+ void core_handleMouseNormal(double ex, double ey);
+diff --git a/client/src/main.c b/client/src/main.c
+index c50382d6..e7a5a0a1 100644
+--- a/client/src/main.c
++++ b/client/src/main.c
+@@ -1235,6 +1235,17 @@ int main_cursorThread(void * unused)
+           g_state.transport.handle, &pointer);
+       continue;
+     }
++
++    if (pointer.flags & LG_TRANSPORT_POINTER_MOVESIZE)
++    {
++      const uint32_t kind = (uint16_t)pointer.x;
++      videoPayloadRelease();
++      g_state.videoOps->frame->releasePointer(
++          g_state.transport.handle, &pointer);
++      core_handleGuestMoveSize(kind);
++      continue;
++    }
++
+     LG_LOCK(g_state.videoSourceLock);
+     const uint64_t sourceGeneration = atomic_load_explicit(
+         &source->generation, memory_order_acquire);
+diff --git a/client/src/main.h b/client/src/main.h
+index 186db4ca..acd0ae64 100644
+--- a/client/src/main.h
++++ b/client/src/main.h
+@@ -355,6 +355,13 @@ struct CursorState
+   /* the button state */
+   unsigned int buttons;
+ 
++  /* seamless move/size: where and when the left button went down in the
++   * window, and the drag Windows started from there (LG_MOVESIZE_MOVE or edge
++   * bits, 0 = none; set by the cursor thread, taken by the input thread) */
++  struct DoublePoint pressPos;
++  uint64_t           pressTime;
++  _Atomic(uint32_t)  moveSize;
++
+   /* the scale factor for the mouse sensitiviy */
+   int sens;
+ 
+diff --git a/client/transports/LGMP/lgmp.c b/client/transports/LGMP/lgmp.c
+index 82b9e450..0098210c 100644
+--- a/client/transports/LGMP/lgmp.c
++++ b/client/transports/LGMP/lgmp.c
+@@ -42,6 +42,13 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++// The IDD's pointer message for a window drag started in Windows (KVMFRCursor.x
++// is the kind). ponytail: defined here and in the IDD's CLGMPControl.cpp rather
++// than in the LGProtocol submodule's KVMFR.h, to keep the patch out of it.
++#ifndef CURSOR_FLAG_MOVESIZE
++#define CURSOR_FLAG_MOVESIZE 32
++#endif
++
+ #define LGMP_TIMING_SPIN_COUNT 4096
+ #define LGMP_RECOVERY_PROBE_INTERVAL_US 10000U
+ #define LGMP_RECOVERY_PROBE_TIMEOUT_US \
+@@ -2479,6 +2486,8 @@ static LG_TransportStatus lgmp_nextPointer(LG_Transport * this,
+     result->flags |= LG_TRANSPORT_POINTER_COLOR_TRANSFORM;
+   if (pointerFlags & CURSOR_FLAG_VISIBLE_VALID)
+     result->flags |= LG_TRANSPORT_POINTER_VISIBLE_VALID;
++  if (pointerFlags & CURSOR_FLAG_MOVESIZE)
++    result->flags |= LG_TRANSPORT_POINTER_MOVESIZE;
+   result->x             = cursor->x;
+   result->y             = cursor->y;
+   result->type          = cursor->type;
+diff --git a/idd/LGCommon/PipeMsg.h b/idd/LGCommon/PipeMsg.h
+index f1cfefb7..a3b5e317 100644
+--- a/idd/LGCommon/PipeMsg.h
++++ b/idd/LGCommon/PipeMsg.h
+@@ -45,18 +45,22 @@ struct LGPipeMsg
+     CLIPBOARD_KICK,
+     CLIPBOARD_RESET,
+     HELLO,
+-    DISPLAY_LAYOUT
++    DISPLAY_LAYOUT,
++    WINDOW_MOVESIZE
+   }
+   type;
+ 
+   enum : uint32_t
+   {
+     RECOVERY_ACTIVE  = 0x1U,
+-    PROTOCOL_VERSION = 4U,
++    PROTOCOL_VERSION = 5U,
+     // Virtual monitors (slots) of the IDD; slot N is IDD connector N.
+     MAX_SLOTS        = 4U,
+     // DISPLAY_LAYOUT slot value carrying the virtual desktop rectangle.
+-    LAYOUT_DESKTOP   = 0xFFFFFFFFU
++    LAYOUT_DESKTOP   = 0xFFFFFFFFU,
++    // WINDOW_MOVESIZE kind for a move (edges are 1 top, 2 bottom, 4 left,
++    // 8 right, combined for corners)
++    MOVESIZE_MOVE    = 0x10U
+   };
+ 
+   union
+@@ -146,6 +150,16 @@ struct LGPipeMsg
+       int32_t  height;
+     }
+     displayLayout;
++
++    // Helper to IDD: Windows started moving or resizing a window on an app
++    // monitor (its title bar or an edge is dragged). kind is
++    // MOVESIZE_MOVE or the edges as xdg_toplevel resize_edge bits.
++    struct
++    {
++      uint32_t slot;
++      uint32_t kind;
++    }
++    windowMoveSize;
+   };
+ };
+ #pragma pack(pop)
+diff --git a/idd/LGIdd/display/CDeviceContext.h b/idd/LGIdd/display/CDeviceContext.h
+index 1b1e7b79..c548d3db 100644
+--- a/idd/LGIdd/display/CDeviceContext.h
++++ b/idd/LGIdd/display/CDeviceContext.h
+@@ -158,6 +158,14 @@ public:
+     return *m_slots[slot].transport;
+   }
+ 
++  // Windows started moving or resizing a window on monitor slot: tell its
++  // client (LGPipeMsg::windowMoveSize).
++  void SendMoveSize(UINT slot, uint32_t kind)
++  {
++    if (slot < m_slotCount && m_slots[slot].transport)
++      m_slots[slot].transport->Control().SendMoveSize(kind);
++  }
++
+   CDisplayConfiguration& GetDisplayConfiguration(UINT slot)
+   {
+     return m_slots[slot < m_slotCount ? slot : 0].display;
+diff --git a/idd/LGIdd/ipc/CPipeServer.cpp b/idd/LGIdd/ipc/CPipeServer.cpp
+index ca9d4d82..26cb6b9e 100644
+--- a/idd/LGIdd/ipc/CPipeServer.cpp
++++ b/idd/LGIdd/ipc/CPipeServer.cpp
+@@ -475,6 +475,10 @@ bool CPipeServer::OnPipeMessage(const void * message, size_t size)
+       HandleDisplayLayout(msg);
+       return true;
+ 
++    case LGPipeMsg::WINDOW_MOVESIZE:
++      HandleWindowMoveSize(msg);
++      return true;
++
+     default:
+       DEBUG_ERROR("Unknown message type %d", msg.type);
+       return false;
+@@ -559,6 +563,14 @@ void CPipeServer::HandleDisplayLayout(const LGPipeMsg & msg)
+     m_layoutDesktop.width, m_layoutDesktop.height);
+ }
+ 
++void CPipeServer::HandleWindowMoveSize(const LGPipeMsg & msg)
++{
++  CSRWSharedLock lock(m_deviceContextLock);
++  if (m_deviceContext)
++    m_deviceContext->SendMoveSize(
++      msg.windowMoveSize.slot, msg.windowMoveSize.kind);
++}
++
+ static uint16_t MapPointerAxis(
+   uint16_t value, int64_t offset, int64_t size, int64_t total)
+ {
+diff --git a/idd/LGIdd/ipc/CPipeServer.h b/idd/LGIdd/ipc/CPipeServer.h
+index b0ea9d89..9d24c409 100644
+--- a/idd/LGIdd/ipc/CPipeServer.h
++++ b/idd/LGIdd/ipc/CPipeServer.h
+@@ -116,6 +116,7 @@ class CPipeServer : private IPipeEndpointHandler,
+ 
+     void HandleReloadSettings();
+     void HandleDisplayLayout(const LGPipeMsg & msg);
++    void HandleWindowMoveSize(const LGPipeMsg & msg);
+     void HandleRecovery(const LGPipeMsg & msg);
+     bool ClearClipboardAuthorityInternal(
+       WDFFILEOBJECT owner, bool closing);
+diff --git a/idd/LGIdd/transport/CControlHub.cpp b/idd/LGIdd/transport/CControlHub.cpp
+index c97af36d..a22b00b0 100644
+--- a/idd/LGIdd/transport/CControlHub.cpp
++++ b/idd/LGIdd/transport/CControlHub.cpp
+@@ -153,6 +153,10 @@ bool CControlHub::Add(
+     selected->deliveredPosition  = 0;
+     selected->deliveredShape     = 0;
+     selected->deliveredTransform = 0;
++    {
++      CSRWSharedLock stateLock(m_stateLock);
++      selected->deliveredMoveSize = m_state.moveSizeRevision;
++    }
+     memset(selected->retryAt, 0, sizeof(selected->retryAt));
+     selected->nextWork       = 0;
+     selected->bindingSerial  = Seq::Next(selected->bindingSerial);
+@@ -300,6 +304,8 @@ bool CControlHub::BeginWork(Sink& sink, Work& work, DWORD& wait)
+     state.positionRevision  = m_state.positionRevision;
+     state.shapeRevision     = m_state.shapeRevision;
+     state.transformRevision = m_state.transformRevision;
++    state.moveSizeKind      = m_state.moveSizeKind;
++    state.moveSizeRevision  = m_state.moveSizeRevision;
+   }
+ 
+   CSRWExclusiveLock lock(sink.lock);
+@@ -314,6 +320,7 @@ bool CControlHub::BeginWork(Sink& sink, Work& work, DWORD& wait)
+     state.positionRevision != sink.deliveredPosition,
+     state.shapeRevision != sink.deliveredShape,
+     state.transformRevision != sink.deliveredTransform,
++    state.moveSizeRevision != sink.deliveredMoveSize,
+   };
+ 
+   unsigned selected = static_cast<unsigned>(WorkType::COUNT);
+@@ -352,11 +359,15 @@ bool CControlHub::BeginWork(Sink& sink, Work& work, DWORD& wait)
+   work.positionRevision   = state.positionRevision;
+   work.shapeRevision      = state.shapeRevision;
+   work.transformRevision  = state.transformRevision;
++  work.moveSizeKind       = state.moveSizeKind;
++  work.moveSizeRevision   = state.moveSizeRevision;
+   work.bindingSerial      = sink.bindingSerial;
+   work.replaySerial       = sink.replaySerial;
+ 
+   if (work.type == WorkType::TRANSFORM)
+     work.transform = std::move(state.transform);
++  else if (work.type == WorkType::MOVESIZE)
++    ;
+   else
+   {
+     work.cursor.IsCursorVisible = state.cursor.IsCursorVisible;
+@@ -428,6 +439,10 @@ bool CControlHub::CompleteWork(
+         sink.deliveredTransform = work.transformRevision;
+         break;
+ 
++      case WorkType::MOVESIZE:
++        sink.deliveredMoveSize = work.moveSizeRevision;
++        break;
++
+       case WorkType::COUNT:
+         break;
+     }
+@@ -456,6 +471,8 @@ void CControlHub::Worker(Sink& sink)
+     ControlResult result;
+     if (work.type == WorkType::TRANSFORM)
+       result = work.target->SetColorTransform(std::move(work.transform));
++    else if (work.type == WorkType::MOVESIZE)
++      result = work.target->SendMoveSize(work.moveSizeKind);
+     else
+       result = work.target->SendCursor(work.cursor,
+         !work.cursorData || work.cursorData->empty() ? nullptr :
+@@ -551,6 +568,16 @@ void CControlHub::SetColorTransform(
+   WakeAll(WorkType::TRANSFORM);
+ }
+ 
++void CControlHub::SendMoveSize(uint32_t kind)
++{
++  {
++    CSRWExclusiveLock lock(m_stateLock);
++    m_state.moveSizeKind     = kind;
++    m_state.moveSizeRevision = Seq::Next(m_state.moveSizeRevision);
++  }
++  WakeAll(WorkType::MOVESIZE);
++}
++
+ std::shared_ptr<const D12ColorTransform>
+ CControlHub::GetColorTransform() const
+ {
+diff --git a/idd/LGIdd/transport/CControlHub.h b/idd/LGIdd/transport/CControlHub.h
+index 8c5b725a..274b8720 100644
+--- a/idd/LGIdd/transport/CControlHub.h
++++ b/idd/LGIdd/transport/CControlHub.h
+@@ -41,6 +41,7 @@ private:
+     POSITION,
+     SHAPE,
+     TRANSFORM,
++    MOVESIZE,
+     COUNT,
+   };
+ 
+@@ -53,6 +54,10 @@ private:
+     uint64_t                 positionRevision = 0;
+     uint64_t                 shapeRevision    = 0;
+     uint64_t                 transformRevision = 1;
++    // An event, not a state: delivered once to the sinks bound when it
++    // happened.
++    uint32_t                 moveSizeKind      = 0;
++    uint64_t                 moveSizeRevision  = 0;
+   };
+ 
+   struct Work
+@@ -66,6 +71,8 @@ private:
+     uint64_t positionRevision = 0;
+     uint64_t shapeRevision    = 0;
+     uint64_t transformRevision = 0;
++    uint32_t moveSizeKind      = 0;
++    uint64_t moveSizeRevision  = 0;
+     uint64_t bindingSerial     = 0;
+     uint64_t replaySerial      = 0;
+   };
+@@ -84,6 +91,7 @@ private:
+     uint64_t       deliveredPosition  = 0;
+     uint64_t       deliveredShape     = 0;
+     uint64_t       deliveredTransform = 0;
++    uint64_t       deliveredMoveSize  = 0;
+     uint64_t       retryAt[static_cast<unsigned>(WorkType::COUNT)] = {};
+     unsigned       nextWork = 0;
+     uint64_t       bindingSerial = 0;
+@@ -130,4 +138,5 @@ public:
+     std::shared_ptr<const D12ColorTransform> transform) override;
+   std::shared_ptr<const D12ColorTransform>
+     GetColorTransform() const override;
++  void SendMoveSize(uint32_t kind) override;
+ };
+diff --git a/idd/LGIdd/transport/IControlSink.h b/idd/LGIdd/transport/IControlSink.h
+index 1c5b4fbf..e59df47b 100644
+--- a/idd/LGIdd/transport/IControlSink.h
++++ b/idd/LGIdd/transport/IControlSink.h
+@@ -66,4 +66,12 @@ public:
+     const BYTE * data, size_t size, UINT sdrWhiteLevel) = 0;
+   virtual ControlResult SetColorTransform(
+     std::shared_ptr<const D12ColorTransform> transform) = 0;
++  // Windows started moving or resizing a window on this monitor
++  // (LGPipeMsg::windowMoveSize kind). Sinks without a way to tell the
++  // client drop it.
++  virtual ControlResult SendMoveSize(uint32_t kind)
++  {
++    (void)kind;
++    return ControlResult::APPLIED;
++  }
+ };
+diff --git a/idd/LGIdd/transport/IControlTransport.h b/idd/LGIdd/transport/IControlTransport.h
+index 7c67f8af..e6c135a8 100644
+--- a/idd/LGIdd/transport/IControlTransport.h
++++ b/idd/LGIdd/transport/IControlTransport.h
+@@ -39,4 +39,5 @@ public:
+     std::shared_ptr<const D12ColorTransform> transform) = 0;
+   virtual std::shared_ptr<const D12ColorTransform>
+     GetColorTransform() const = 0;
++  virtual void SendMoveSize(uint32_t kind) = 0;
+ };
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPControl.cpp b/idd/LGIdd/transport/lgmp/CLGMPControl.cpp
+index 2a5bcc1f..d7b32556 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPControl.cpp
++++ b/idd/LGIdd/transport/lgmp/CLGMPControl.cpp
+@@ -27,6 +27,15 @@
+ 
+ #include <utility>
+ 
++// Pointer message flag: Windows started moving or resizing a window on this
++// monitor; KVMFRCursor.x carries LGPipeMsg::windowMoveSize kind and nothing
++// else in the message is valid. Clients that don't know it ignore it.
++// ponytail: defined here and in the client's LGMP transport rather than in the
++// LGProtocol submodule's KVMFR.h, to keep the patch out of the submodule.
++#ifndef CURSOR_FLAG_MOVESIZE
++#define CURSOR_FLAG_MOVESIZE 32
++#endif
++
+ static const uint32_t MAX_POINTER_SIZE =
+   (uint32_t)(sizeof(KVMFRCursor) + (512 * 512 * 4));
+ static const uint32_t POINTER_POSITION_SIZE =
+@@ -270,6 +279,35 @@ ControlResult CLGMPControl::SendCursor(
+   return ControlResult::FAILED;
+ }
+ 
++ControlResult CLGMPControl::SendMoveSize(uint32_t kind)
++{
++  if (!m_pointerQueue)
++    return ControlResult::FAILED;
++
++  int * index = &m_pointerMemoryIndex;
++  PLGMPMemory mem = FindAvailable(m_pointerMemory, LGMP_Q_POINTER_LEN, *index);
++  if (!mem)
++    return ControlResult::RETRY;
++
++  KVMFRCursor * cursor = (KVMFRCursor *)lgmpHostMemPtr(mem);
++  memset(cursor, 0, sizeof(*cursor));
++  cursor->x = (int16_t)kind;
++
++  const LGMP_STATUS status =
++    lgmpHostQueuePost(m_pointerQueue, CURSOR_FLAG_MOVESIZE, mem);
++  if (status == LGMP_OK)
++  {
++    *index = (*index + 1) % LGMP_Q_POINTER_LEN;
++    return ControlResult::APPLIED;
++  }
++  if (status == LGMP_ERR_QUEUE_FULL)
++    return ControlResult::RETRY;
++
++  DEBUG_ERROR("lgmpHostQueuePost Failed (MoveSize): %s",
++    lgmpStatusString(status));
++  return ControlResult::FAILED;
++}
++
+ ControlResult CLGMPControl::SetColorTransform(
+   std::shared_ptr<const D12ColorTransform> transform)
+ {
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPControl.h b/idd/LGIdd/transport/lgmp/CLGMPControl.h
+index d96a0c1b..5976d674 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPControl.h
++++ b/idd/LGIdd/transport/lgmp/CLGMPControl.h
+@@ -81,6 +81,7 @@ public:
+     IControlEvents * events, const ControlToken& token) override;
+   ControlResult SendCursor(const IDARG_OUT_QUERY_HWCURSOR& info,
+     const BYTE * data, size_t size, UINT sdrWhiteLevel) override;
++  ControlResult SendMoveSize(uint32_t kind) override;
+   ControlResult SetColorTransform(
+     std::shared_ptr<const D12ColorTransform> transform) override;
+ };
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index 25923d52..457f7404 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -1383,6 +1383,53 @@ void CPipeClient::ReapplyDisplayModes()
+     SetEvent(m_displayModeWake);
+ }
+ 
++void CPipeClient::OnMoveSizeStart(HWND hwnd)
++{
++  POINT pt;
++  if (!GetCursorPos(&pt))
++    return;
++
++  uint32_t slot = LGLayoutMonitor::UNKNOWN_SLOT;
++  {
++    CSRWSharedLock lock(m_layoutLock);
++    for (const LGLayoutMonitor& monitor : m_layout)
++      if (PtInRect(&monitor.rect, pt))
++        slot = monitor.slot;
++  }
++  // The desktop monitor keeps Windows' own moves.
++  if (slot == LGLayoutMonitor::UNKNOWN_SLOT || slot == 0)
++    return;
++
++  // What the drag does, from where Windows says the pointer is.
++  DWORD_PTR hit = HTCAPTION;
++  if (!SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0,
++        MAKELPARAM(pt.x, pt.y), SMTO_ABORTIFHUNG, 100, &hit))
++    hit = HTCAPTION;
++
++  uint32_t kind;
++  switch (hit)
++  {
++    case HTTOP        : kind = 1;     break;
++    case HTBOTTOM     : kind = 2;     break;
++    case HTLEFT       : kind = 4;     break;
++    case HTTOPLEFT    : kind = 1 | 4; break;
++    case HTBOTTOMLEFT : kind = 2 | 4; break;
++    case HTRIGHT      : kind = 8;     break;
++    case HTTOPRIGHT   : kind = 1 | 8; break;
++    case HTBOTTOMRIGHT: kind = 2 | 8; break;
++    default           : kind = LGPipeMsg::MOVESIZE_MOVE; break;
++  }
++
++  LGPipeMsg msg = {};
++  msg.size                = sizeof(msg);
++  msg.type                = LGPipeMsg::WINDOW_MOVESIZE;
++  msg.windowMoveSize.slot = slot;
++  msg.windowMoveSize.kind = kind;
++  WriteMsg(msg);
++  DEBUG_TRACE("Window move/size on monitor %u: hit %u, kind 0x%x",
++    slot, (unsigned)hit, kind);
++}
++
+ void CPipeClient::PublishLayout(bool force)
+ {
+   std::vector<LGLayoutMonitor> monitors;
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index 45bac646..23e9ea14 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -135,6 +135,9 @@ public:
+   // Sends the LG monitor layout to the IDD and stores it in the registry
+   // when it changed (always resent to the IDD when force is set).
+   void PublishLayout(bool force = false);
++  // EVENT_SYSTEM_MOVESIZESTART: on an app monitor (slot > 0) tell the IDD
++  // what the drag does, so the client hands it to the host's window manager.
++  void OnMoveSizeStart(HWND hwnd);
+ };
+ 
+ extern CPipeClient g_pipe;
+diff --git a/idd/LGIddHelper/main.cpp b/idd/LGIddHelper/main.cpp
+index 18cd6893..c36a9acf 100644
+--- a/idd/LGIddHelper/main.cpp
++++ b/idd/LGIddHelper/main.cpp
+@@ -322,6 +322,20 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
+     return EXIT_FAILURE;
+   }
+ 
++  // Windows starting to move or resize a window (its title bar or an edge is
++  // dragged): on an app monitor the client hands the drag to the host's
++  // window manager. Out of context: delivered through this thread's loop.
++  HWINEVENTHOOK moveSizeHook = SetWinEventHook(
++    EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART, nullptr,
++    [](HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD)
++    {
++      if (idObject == OBJID_WINDOW && hwnd)
++        g_pipe.OnMoveSizeStart(hwnd);
++    },
++    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
++  if (!moveSizeHook)
++    DEBUG_WARN_HR(GetLastError(), "Failed to hook window moves");
++
+   MSG msg;
+   while (GetMessage(&msg, NULL, 0, 0) > 0)
+   {
+@@ -333,6 +347,9 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
+     }
+   }
+ 
++  if (moveSizeHook)
++    UnhookWinEvent(moveSizeHook);
++
+   if (!SetEvent(lifetimeThreadStop.Get()))
+     DEBUG_ERROR_HR(GetLastError(),
+       "Failed to stop the service lifetime wait thread");

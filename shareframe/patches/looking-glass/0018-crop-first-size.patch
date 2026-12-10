@@ -1,0 +1,30 @@
+diff --git a/client/src/core.c b/client/src/core.c
+index df70fcd7..cf5ae700 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -684,7 +684,8 @@ void core_handleGuestWindowRect(int x, int y, int w, int h)
+     return;
+   }
+   atomic_store(&g_state.crop.goneAt, 0);
+-  if (!g_state.crop.shownAt)
++  const bool first = !g_state.crop.shownAt;
++  if (first)
+     g_state.crop.shownAt = microtime();
+ 
+   DEBUG_INFO("Guest app window: %dx%d at %d,%d", w, h, x, y);
+@@ -702,11 +703,12 @@ void core_handleGuestWindowRect(int x, int y, int w, int h)
+   // monitor (the helper resizes a maximized app too).
+   // Not while this window is being resized, or just after asking: a size that
+   // arrives then is one the app is still catching up through, and following
+-  // it would fight the drag.
+-  if (!atomic_load(&g_state.crop.maximized) && !sized &&
++  // it would fight the drag. The app's first window always: it opens at its
++  // own size, not this window's default.
++  if (!atomic_load(&g_state.crop.maximized) && (first || (!sized &&
+       !atomic_load(&g_state.crop.resizing) &&
+       microtime() - g_state.crop.reqAt > CROP_SETTLE_US &&
+-      (w != g_state.crop.reqW || h != g_state.crop.reqH))
++      (w != g_state.crop.reqW || h != g_state.crop.reqH))))
+   {
+     g_state.crop.reqW = w;
+     g_state.crop.reqH = h;

@@ -1,0 +1,900 @@
+diff --git a/idd/LGIdd/LGIdd.vcxproj b/idd/LGIdd/LGIdd.vcxproj
+index ab9cd486..672706a5 100644
+--- a/idd/LGIdd/LGIdd.vcxproj
++++ b/idd/LGIdd/LGIdd.vcxproj
+@@ -41,6 +41,7 @@
+     <ClCompile Include="display\CMonitorManager.cpp" />
+     <ClCompile Include="display\CDeviceContext.cpp" />
+     <ClCompile Include="display\CMonitorContext.cpp" />
++    <ClCompile Include="capture\CD3D11FrameProcessor.cpp" />
+     <ClCompile Include="capture\CFrameBufferPool.cpp" />
+     <ClCompile Include="capture\CFrameBufferResource.cpp" />
+     <ClCompile Include="capture\CFrameExec.cpp" />
+@@ -104,6 +105,7 @@
+     <ClInclude Include="capture\CFrameBufferPool.h" />
+     <ClInclude Include="capture\CFrameBufferResource.h" />
+     <ClInclude Include="capture\CFrameExec.h" />
++    <ClInclude Include="capture\CD3D11FrameProcessor.h" />
+     <ClInclude Include="capture\CFrameGraph.h" />
+     <ClInclude Include="capture\CFrameTex.h" />
+     <ClInclude Include="capture\CFrameProcessor.h" />
+diff --git a/idd/LGIdd/LGIdd.vcxproj.filters b/idd/LGIdd/LGIdd.vcxproj.filters
+index f3f650b8..70963cfb 100644
+--- a/idd/LGIdd/LGIdd.vcxproj.filters
++++ b/idd/LGIdd/LGIdd.vcxproj.filters
+@@ -97,6 +97,9 @@
+     <ClInclude Include="capture\CFrameExec.h">
+       <Filter>Capture</Filter>
+     </ClInclude>
++    <ClInclude Include="capture\CD3D11FrameProcessor.h">
++      <Filter>Capture</Filter>
++    </ClInclude>
+     <ClInclude Include="capture\CFrameGraph.h">
+       <Filter>Capture</Filter>
+     </ClInclude>
+@@ -312,6 +315,9 @@
+     <ClCompile Include="capture\CFrameExec.cpp">
+       <Filter>Capture</Filter>
+     </ClCompile>
++    <ClCompile Include="capture\CD3D11FrameProcessor.cpp">
++      <Filter>Capture</Filter>
++    </ClCompile>
+     <ClCompile Include="capture\CFrameGraph.cpp">
+       <Filter>Capture</Filter>
+     </ClCompile>
+diff --git a/idd/LGIdd/capture/CD3D11FrameProcessor.cpp b/idd/LGIdd/capture/CD3D11FrameProcessor.cpp
+new file mode 100644
+index 00000000..f12c0741
+--- /dev/null
++++ b/idd/LGIdd/capture/CD3D11FrameProcessor.cpp
+@@ -0,0 +1,325 @@
++/**
++ * Looking Glass
++ * Copyright © 2017-2026 The Looking Glass Authors
++ * https://looking-glass.io
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, write to the Free Software Foundation, Inc., 59
++ * Temple Place, Suite 330, Boston, MA 02111-1307 USA
++ */
++
++#include "capture/CD3D11FrameProcessor.h"
++#include "capture/CFrameProcessorUtil.h"
++#include "transport/IFrameTransport.h"
++#include "CDebug.h"
++
++#include <cstring>
++#include <utility>
++
++static const unsigned BGRA_BYTES_PER_PIXEL = 4;
++
++CD3D11FrameProcessor::CD3D11FrameProcessor(IFrameTransport * transport,
++    std::shared_ptr<CD3D11Device> dx11,
++    CPostProcessor postProcessors[CAPTURE_PIPELINE_SLOTS],
++    CSRWLock * pipelineLock, HANDLE terminateEvent) :
++  CFrameProcessor(transport, nullptr, postProcessors,
++    pipelineLock, terminateEvent),
++  m_dx11(std::move(dx11))
++{
++}
++
++bool CD3D11FrameProcessor::IsValid() const
++{
++  return CFrameProcessor::IsValid() && m_dx11 &&
++    m_dx11->GetDevice().Get() && m_dx11->GetContext().Get();
++}
++
++bool CD3D11FrameProcessor::Configure(const D3D11_TEXTURE2D_DESC& desc)
++{
++  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
++      desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
++  {
++    if (desc.Format != m_refusedFormat)
++      DEBUG_ERROR("D3D11 frame path only supports SDR 8-bit BGRA, "
++        "skipping frames in DXGI format %u (HDR needs FramePath=1)",
++        (unsigned)desc.Format);
++    m_refusedFormat = desc.Format;
++    return false;
++  }
++  m_refusedFormat = DXGI_FORMAT_UNKNOWN;
++
++  if (m_staging[0].tex && m_staging[1].tex &&
++      desc.Width  == m_width  &&
++      desc.Height == m_height &&
++      desc.Format == m_format)
++    return true;
++
++  // A queued frame of the old layout is stale; the next one is full damage.
++  for (Staging& staging : m_staging)
++  {
++    staging.tex.Reset();
++    staging.pending = false;
++  }
++  m_width  = 0;
++  m_height = 0;
++  m_format = DXGI_FORMAT_UNKNOWN;
++
++  D3D11_TEXTURE2D_DESC stagingDesc = {};
++  stagingDesc.Width            = desc.Width;
++  stagingDesc.Height           = desc.Height;
++  stagingDesc.MipLevels        = 1;
++  stagingDesc.ArraySize        = 1;
++  stagingDesc.Format           = desc.Format;
++  stagingDesc.SampleDesc.Count = 1;
++  stagingDesc.Usage            = D3D11_USAGE_STAGING;
++  stagingDesc.BindFlags        = 0;
++  stagingDesc.CPUAccessFlags   = D3D11_CPU_ACCESS_READ;
++  stagingDesc.MiscFlags        = 0;
++
++  for (Staging& staging : m_staging)
++  {
++    const HRESULT hr = m_dx11->GetDevice()->CreateTexture2D(
++      &stagingDesc, nullptr, staging.tex.ReleaseAndGetAddressOf());
++    if (FAILED(hr))
++    {
++      DEBUG_ERROR_HR(hr, "Failed to create the D3D11 staging texture");
++      for (Staging& created : m_staging)
++        created.tex.Reset();
++      return false;
++    }
++  }
++
++  // The bytes of the _SRGB variant are identical; describe both as BGRA.
++  FrameProfile profile;
++  profile.storage = FrameStorage::D3D12_TEXTURE;
++  profile.pixel   = FramePixel::BGRA8;
++  profile.signal  = FrameSignal::SRGB;
++  m_frameFormat = D12FrameFormat();
++  if (!D12::Set(m_frameFormat, profile, desc.Width, desc.Height))
++  {
++    DEBUG_ERROR("Failed to describe the %ux%u D3D11 frame",
++      desc.Width, desc.Height);
++    for (Staging& created : m_staging)
++      created.tex.Reset();
++    return false;
++  }
++
++  m_width  = desc.Width;
++  m_height = desc.Height;
++  m_format = desc.Format;
++  m_next   = 0;
++  SetFullDamage();
++  m_transport->ForceFrame();
++  DEBUG_INFO("D3D11 frame path: %ux%u staging textures created",
++    desc.Width, desc.Height);
++  return true;
++}
++
++bool CD3D11FrameProcessor::SubmitTexture(ID3D11Texture2D * texture,
++  const RECT dirtyRects[], unsigned nbDirtyRects, bool noImageUpdate,
++  uint64_t captureTime, uint64_t postProcessStart)
++{
++  // A re-encode marker with nothing outstanding has nothing new to copy.
++  if (noImageUpdate && !HasPendingDamage())
++    return Flush();
++
++  Staging& current = m_staging[m_next];
++  if (!texture || !current.tex)
++  {
++    SetFullDamage();
++    return false;
++  }
++
++  ComPtr<ID3D11DeviceContext4> context = m_dx11->GetContext();
++  context->CopySubresourceRegion(
++    current.tex.Get(), 0, 0, 0, 0, texture, 0, nullptr);
++  // Start the copy now; it must also be submitted before IddCx gets the
++  // surface back in IddCxSwapChainFinishedProcessingFrame.
++  context->Flush();
++
++  current.pending          = true;
++  current.noImageUpdate    = noImageUpdate;
++  current.captureTime      = captureTime;
++  current.postProcessStart = postProcessStart;
++  current.nbDirtyRects     = 0;
++  if (!noImageUpdate && dirtyRects &&
++      nbDirtyRects && nbDirtyRects <= LG_MAX_DIRTY_RECTS)
++  {
++    memcpy(current.dirtyRects, dirtyRects,
++      nbDirtyRects * sizeof(*dirtyRects));
++    current.nbDirtyRects = nbDirtyRects;
++  }
++
++  Staging& previous = m_staging[m_next ^ 1];
++  m_next ^= 1;
++  return previous.pending ? PublishStaging(previous) : true;
++}
++
++bool CD3D11FrameProcessor::Flush()
++{
++  Staging& queued = m_staging[m_next ^ 1];
++  return queued.pending ? PublishStaging(queued) : true;
++}
++
++bool CD3D11FrameProcessor::PublishStaging(Staging& staging)
++{
++  staging.pending = false;
++
++  // Damage is accumulated when the frame is published, not when it is
++  // queued, so it cannot be consumed by the older frame still in staging.
++  if (!staging.noImageUpdate)
++    AccumulateDamage(staging.dirtyRects, staging.nbDirtyRects);
++  else if (!HasPendingDamage())
++    return true;
++
++  ComPtr<ID3D11DeviceContext4> context = m_dx11->GetContext();
++  const uint64_t mapStart = CFrameScheduler::Nanotime();
++  D3D11_MAPPED_SUBRESOURCE map = {};
++  const HRESULT hr = context->Map(
++    staging.tex.Get(), 0, D3D11_MAP_READ, 0, &map);
++  if (FAILED(hr))
++  {
++    DEBUG_ERROR_HR(hr, "Failed to map the D3D11 staging texture");
++    SetFullDamage();
++    return false;
++  }
++
++  const bool result = Write(staging,
++    static_cast<uint8_t *>(map.pData), map.RowPitch, mapStart);
++  context->Unmap(staging.tex.Get(), 0);
++  return result;
++}
++
++bool CD3D11FrameProcessor::Write(const Staging& staging, uint8_t * data,
++  unsigned pitch, uint64_t mapStart)
++{
++  const unsigned width     = m_frameFormat.width;
++  const unsigned height    = m_frameFormat.height;
++  const size_t   rowBytes  = (size_t)width * BGRA_BYTES_PER_PIXEL;
++  const size_t   frameSize = (size_t)pitch * height;
++  if (!data || !width || !height || pitch < rowBytes ||
++      pitch % BGRA_BYTES_PER_PIXEL ||
++      frameSize > m_transport->GetMaxFrameSize())
++  {
++    DEBUG_ERROR("D3D11 frame does not fit in primary frame memory");
++    SetFullDamage();
++    return false;
++  }
++
++  enum class BackpressureResult
++  {
++    RETRY,
++    COMPLETE,
++    FAILED,
++  };
++  const auto handleBackpressure = [this, &staging]()
++  {
++    if (!staging.noImageUpdate)
++    {
++      m_transport->FrameSuperseded();
++      return BackpressureResult::COMPLETE;
++    }
++
++    const DWORD result = WaitForSingleObject(m_terminateEvent, 1);
++    if (result == WAIT_TIMEOUT)
++      return BackpressureResult::RETRY;
++    if (result == WAIT_OBJECT_0)
++      return BackpressureResult::COMPLETE;
++    DEBUG_ERROR_HR(HRESULT_FROM_WIN32(GetLastError()),
++      "Failed while waiting to retry D3D11 frame publication");
++    return BackpressureResult::FAILED;
++  };
++
++  uint64_t contentSerial = 0;
++  for (;;)
++  {
++    FramePlan plan = {};
++    if (!m_transport->GetImmediatePrimaryFramePlan(
++          CFrameScheduler::Nanotime(), plan))
++    {
++      const BackpressureResult result = handleBackpressure();
++      if (result == BackpressureResult::RETRY)
++        continue;
++      return result == BackpressureResult::COMPLETE;
++    }
++    if (plan.count != 1 || !plan.targets[0].primary)
++    {
++      DEBUG_ERROR("D3D11 capture received an invalid primary frame plan");
++      SetFullDamage();
++      return false;
++    }
++    if (!contentSerial)
++      contentSerial = m_transport->NextContentSerial();
++
++    RECT dirtyRects[LG_MAX_DIRTY_RECTS] = {};
++    unsigned nbDirtyRects = 0;
++    const bool hasDamage = TakePendingDamage(dirtyRects, &nbDirtyRects);
++    CFrameProcessorUtil::ClipDirtyRects(
++      dirtyRects, &nbDirtyRects, width, height);
++
++    PreparedFrameBatch prepared = {};
++    if (!m_transport->PrepareFrameBatch(plan, contentSerial,
++          pitch, frameSize, m_frameFormat, m_frameFormat,
++          dirtyRects, nbDirtyRects, staging.noImageUpdate, prepared))
++    {
++      RestorePendingDamage(dirtyRects, nbDirtyRects, hasDamage);
++      const BackpressureResult result = handleBackpressure();
++      if (result == BackpressureResult::RETRY)
++        continue;
++      return result == BackpressureResult::COMPLETE;
++    }
++    if (prepared.count != 1 || !prepared.targets[0].direct)
++    {
++      m_transport->AbortFrameBatch(prepared.token);
++      RestorePendingDamage(dirtyRects, nbDirtyRects, hasDamage);
++      DEBUG_ERROR("D3D11 capture received an invalid primary frame target");
++      SetFullDamage();
++      return false;
++    }
++
++    const uint32_t accepted =
++      m_transport->PublishFrameBatch(prepared.token);
++    if (accepted != 1U)
++    {
++      if (accepted)
++        m_transport->FailFrameBatch(prepared.token);
++      RestorePendingDamage(dirtyRects, nbDirtyRects, hasDamage);
++      const BackpressureResult result = handleBackpressure();
++      if (result == BackpressureResult::RETRY)
++        continue;
++      return result == BackpressureResult::COMPLETE;
++    }
++
++    // ponytail: full-frame CPU copy on every publish; damage-limited copies
++    // need BuildCopyDamage's buffer-rotation rules if this shows in profiles.
++    // The last row is copied without its pitch padding, which a mapped
++    // staging texture does not have to provide.
++    const uint64_t copyStart = CFrameScheduler::Nanotime();
++    m_transport->WriteFrameTarget(prepared.token, 0, data, 0,
++      frameSize - pitch + rowBytes, false);
++    m_transport->FinalizeFrameTarget(prepared.token, 0);
++
++    const uint64_t publishedAt = CFrameScheduler::Nanotime();
++    const uint64_t readyTime = mapStart >= staging.postProcessStart ?
++      mapStart - staging.postProcessStart : 0;
++    m_transport->SetFrameTargetTiming(prepared.token, 0,
++      staging.captureTime, 0, publishedAt - mapStart, readyTime, 0,
++      publishedAt);
++    m_transport->TryRecordFrameTiming(
++      prepared.token, 0, publishedAt - copyStart);
++    m_transport->CompleteFrameTarget(prepared.token, 0, true);
++    m_transport->CommitFrameBatch(prepared.token);
++    CommitDamage(dirtyRects, nbDirtyRects);
++    return true;
++  }
++}
+diff --git a/idd/LGIdd/capture/CD3D11FrameProcessor.h b/idd/LGIdd/capture/CD3D11FrameProcessor.h
+new file mode 100644
+index 00000000..01594cb7
+--- /dev/null
++++ b/idd/LGIdd/capture/CD3D11FrameProcessor.h
+@@ -0,0 +1,91 @@
++/**
++ * Looking Glass
++ * Copyright © 2017-2026 The Looking Glass Authors
++ * https://looking-glass.io
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
++ * more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, write to the Free Software Foundation, Inc., 59
++ * Temple Place, Suite 330, Boston, MA 02111-1307 USA
++ */
++
++#pragma once
++
++#include "capture/CFrameProcessor.h"
++#include "d3d/CD3D11Device.h"
++
++#include <d3d11_4.h>
++#include <memory>
++
++// D3D11-only capture: the acquired IddCx surface is copied into a CPU
++// readable staging texture on the IDD's own D3D11 device and written to the
++// primary transport target by the CPU. No D3D12 device, no D3D11/D3D12
++// interop and no post-processing. Only SDR 8-bit BGRA surfaces are supported.
++class CD3D11FrameProcessor final : public CFrameProcessor
++{
++private:
++  struct Staging
++  {
++    ComPtr<ID3D11Texture2D> tex;
++    bool                    pending          = false;
++    bool                    noImageUpdate    = false;
++    // Zero rectangles means full damage.
++    RECT                    dirtyRects[LG_MAX_DIRTY_RECTS] = {};
++    unsigned                nbDirtyRects     = 0;
++    uint64_t                captureTime      = 0;
++    uint64_t                postProcessStart = 0;
++  };
++
++  std::shared_ptr<CD3D11Device> m_dx11;
++  // Two staging textures: the copy is queued into one while the other (the
++  // previous frame) is mapped, so Map never waits on the copy just queued.
++  Staging        m_staging[2];
++  unsigned       m_next          = 0;
++  UINT           m_width         = 0;
++  UINT           m_height        = 0;
++  DXGI_FORMAT    m_format        = DXGI_FORMAT_UNKNOWN;
++  DXGI_FORMAT    m_refusedFormat = DXGI_FORMAT_UNKNOWN;
++  D12FrameFormat m_frameFormat;
++
++  bool PublishStaging(Staging& staging);
++  bool Write(const Staging& staging, uint8_t * data, unsigned pitch,
++    uint64_t mapStart);
++
++public:
++  CD3D11FrameProcessor(IFrameTransport * transport,
++    std::shared_ptr<CD3D11Device> dx11,
++    CPostProcessor postProcessors[CAPTURE_PIPELINE_SLOTS],
++    CSRWLock * pipelineLock, HANDLE terminateEvent);
++
++  bool IsValid() const override;
++  bool Submit(const FrameSubmission&) override { return false; }
++  bool HasReadyFrame() const override { return false; }
++  bool Publish(const FramePlan&, uint64_t) override { return false; }
++  bool UsesCadence() const override { return false; }
++
++  // (Re)creates the staging textures for this surface layout. Returns false
++  // for an unsupported format (see Refused) or on a resource failure.
++  bool Configure(const D3D11_TEXTURE2D_DESC& desc);
++  bool Refused() const { return m_refusedFormat != DXGI_FORMAT_UNKNOWN; }
++  const D12FrameFormat& GetFrameFormat() const { return m_frameFormat; }
++
++  // Queues a copy of the acquired surface and publishes the previously
++  // queued frame. Configure must have succeeded for this surface. A null
++  // dirtyRects or zero count means full damage.
++  bool SubmitTexture(ID3D11Texture2D * texture, const RECT dirtyRects[],
++    unsigned nbDirtyRects, bool noImageUpdate, uint64_t captureTime,
++    uint64_t postProcessStart);
++
++  // A queued frame waits for the next frame or a Flush.
++  bool HasPending() const { return m_staging[m_next ^ 1].pending; }
++  bool Flush();
++};
+diff --git a/idd/LGIdd/capture/CSwapChainProcessor.cpp b/idd/LGIdd/capture/CSwapChainProcessor.cpp
+index 89e34f1b..a5b3845b 100644
+--- a/idd/LGIdd/capture/CSwapChainProcessor.cpp
++++ b/idd/LGIdd/capture/CSwapChainProcessor.cpp
+@@ -22,6 +22,7 @@
+ #include "capture/CFrameProcessorUtil.h"
+ #include "Atomic.h"
+ #include "CSRWLock.h"
++#include "config/CSettings.h"
+ #include "display/IddCxCompat.h"
+ #include "display/CDeviceContext.h"
+ #include "display/CMonitorContext.h"
+@@ -41,6 +42,9 @@
+ static const uint32_t HDR_PQ_MIN_LUMINANCE = 50;
+ static const uint32_t HDR_PQ_MAX_LUMINANCE = 10000;
+ static const uint64_t GRAPH_RETRY_NS       = 250000000ULL;
++// ponytail: fixed delay before a queued D3D11 frame is published without a
++// successor; make it adaptive if the added latency matters.
++static const DWORD    STAGING_FLUSH_MS     = 2;
+ 
+ static bool MakeGraphCfg(const D12FrameFormat& source,
+   const D12FrameFormat& checkpoint, bool software,
+@@ -121,6 +125,14 @@ bool CSwapChainProcessor::Start()
+ 
+ bool CSwapChainProcessor::InitializePipeline()
+ {
++  const DWORD framePath = CSettings::GetFramePath();
++  if (framePath == CSettings::FRAME_PATH_D3D11)
++    return InitializeD3D11Pipeline("selected by FramePath=2");
++  // Only possible in auto mode: FramePath=1 creates the device at 11_1 only.
++  if (m_dx11Device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_1)
++    return InitializeD3D11Pipeline(
++      "D3D11 feature level 11_1 (required for D3D12 interop) is unavailable");
++
+   for (;;)
+   {
+     if (!m_monitorContext->IsAssignmentCurrent(m_assignmentGeneration) ||
+@@ -145,7 +157,11 @@ bool CSwapChainProcessor::InitializePipeline()
+       continue;
+     }
+     if (result == CD3D12Device::FAILURE)
++    {
++      if (framePath == CSettings::FRAME_PATH_AUTO)
++        return InitializeD3D11Pipeline("D3D12 device initialization failed");
+       return false;
++    }
+ 
+     if (!m_devContext->SetupTransport(m_slot, alignSize))
+     {
+@@ -213,6 +229,46 @@ bool CSwapChainProcessor::InitializePipeline()
+     return false;
+   }
+ 
++  return StartPublisher();
++}
++
++bool CSwapChainProcessor::InitializeD3D11Pipeline(const char * reason)
++{
++  if (!m_monitorContext->IsAssignmentCurrent(m_assignmentGeneration) ||
++      WaitForSingleObject(m_terminateEvent.Get(), 0) == WAIT_OBJECT_0)
++    return false;
++
++  UINT64 alignSize = CPlatformInfo::GetPageSize();
++  if (!m_devContext->SetupTransport(m_slot, alignSize))
++  {
++    DEBUG_ERROR("Transport setup failed");
++    return false;
++  }
++
++  if (!StartD3D11Path(reason))
++    return false;
++  return StartPublisher();
++}
++
++bool CSwapChainProcessor::StartD3D11Path(const char * reason)
++{
++  std::unique_ptr<CD3D11FrameProcessor> processor(
++    new (std::nothrow) CD3D11FrameProcessor(&m_transport, m_dx11Device,
++      m_postProcessors, &m_pipelineLock, m_terminateEvent.Get()));
++  if (!processor || !processor->IsValid())
++  {
++    DEBUG_ERROR("Failed to create the D3D11 frame processor");
++    return false;
++  }
++
++  DEBUG_INFO("Using the D3D11 frame path: %s", reason);
++  m_d3d11Processor = std::move(processor);
++  Atomic::Store(m_d3d11Active, true, std::memory_order_release);
++  return true;
++}
++
++bool CSwapChainProcessor::StartPublisher()
++{
+   if (!m_monitorContext->IsAssignmentCurrent(m_assignmentGeneration) ||
+       WaitForSingleObject(m_terminateEvent.Get(), 0) == WAIT_OBJECT_0)
+     return false;
+@@ -251,6 +307,7 @@ CSwapChainProcessor::~CSwapChainProcessor()
+   for (CPostProcessor& postProcessor : m_postProcessors)
+     postProcessor.Reset();
+   m_frameProcessor.reset();
++  m_d3d11Processor.reset();
+   m_resPool.Reset();
+   delete[] m_shapeBuffer;
+ }
+@@ -425,7 +482,14 @@ void CSwapChainProcessor::SwapChainThreadCore()
+         m_newFrameEvent,
+         m_terminateEvent.Get()
+       };
+-      DWORD waitResult = WaitForMultipleObjects(ARRAYSIZE(waitHandles), waitHandles, FALSE, 17);
++      // A queued D3D11 frame is published by its successor, or here once
++      // no successor arrived within STAGING_FLUSH_MS.
++      const bool flush = m_d3d11Processor && m_d3d11Processor->HasPending();
++      DWORD waitResult = WaitForMultipleObjects(ARRAYSIZE(waitHandles),
++        waitHandles, FALSE, flush ? STAGING_FLUSH_MS : 17);
++      if (flush && waitResult == WAIT_TIMEOUT &&
++          !m_d3d11Processor->Flush())
++        DEBUG_WARN("Failed to submit frame");
+       if (waitResult == WAIT_OBJECT_0 || waitResult == WAIT_TIMEOUT)
+         continue;
+       else if (waitResult == WAIT_OBJECT_0 + 1)
+@@ -537,8 +601,10 @@ void CSwapChainProcessor::QueueGraph(const D12FrameFormat& source,
+   const D12FrameFormat& checkpoint)
+ {
+   GraphCfg cfg;
++  // The D3D11 path feeds only the primary target, like software capture.
+   if (!MakeGraphCfg(
+-        source, checkpoint, m_dx11Device->IsSoftware(),
++        source, checkpoint,
++        m_dx11Device->IsSoftware() || m_d3d11Processor != nullptr,
+         m_renderAdapter, cfg))
+     return;
+   CTransportManager& transport = m_devContext->GetTransport(m_slot);
+@@ -572,8 +638,10 @@ void CSwapChainProcessor::CfgGraph()
+     return;
+ 
+   m_graphPending = false;
+-  const CfgResult result =
+-    transport.Cfg(m_graphCfg, m_graphRev, m_graph, &m_exec);
++  // Texture routes need the D3D12 frame graph executor; without it they are
++  // rejected and only legacy routes are configured.
++  const CfgResult result = transport.Cfg(m_graphCfg, m_graphRev, m_graph,
++    m_d3d11Processor ? nullptr : &m_exec);
+   if (result == CfgResult::ACCEPTED)
+   {
+     m_graphRetryAt = 0;
+@@ -640,17 +708,35 @@ bool CSwapChainProcessor::SwapChainNewFrame(ComPtr<IDXGIResource> acquiredBuffer
+   {
+     DEBUG_ERROR_HR(hr,
+       "Failed to obtain the ID3D11Texture2D from the acquiredBuffer");
+-    m_frameProcessor->SetFullDamage();
++    if (m_d3d11Processor)
++      m_d3d11Processor->SetFullDamage();
++    else
++      m_frameProcessor->SetFullDamage();
+     return false;
+   }
+ 
++  if (m_d3d11Processor)
++    return SwapChainNewFrameD3D11(texture.Get(), dirtyRects,
++      fullDamage ? 0 : resolvedDirtyRectCount, noImageUpdate,
++      captureTime, postProcessStart);
++
+   CInteropResource * srcRes = m_resPool.Get(texture);
+   if (!srcRes)
+   {
++    // D3D12 never opened a surface of this swap chain: in auto mode stay on
++    // the D3D11 path for it instead of failing every frame.
++    if (!m_interopVerified &&
++        CSettings::GetFramePath() == CSettings::FRAME_PATH_AUTO &&
++        StartD3D11Path("D3D12 interop failed on the first frame"))
++      return SwapChainNewFrameD3D11(texture.Get(), dirtyRects,
++        fullDamage ? 0 : resolvedDirtyRectCount, noImageUpdate,
++        captureTime, postProcessStart);
++
+     DEBUG_ERROR("Failed to get a CInteropResource from the pool");
+     m_frameProcessor->SetFullDamage();
+     return false;
+   }
++  m_interopVerified = true;
+ 
+   if (fullDamage)
+     srcRes->SetFullDamage();
+@@ -864,6 +950,27 @@ bool CSwapChainProcessor::SwapChainNewFrame(ComPtr<IDXGIResource> acquiredBuffer
+   return m_frameProcessor->Submit(submission);
+ }
+ 
++bool CSwapChainProcessor::SwapChainNewFrameD3D11(ID3D11Texture2D * texture,
++  const RECT dirtyRects[], unsigned dirtyRectCount, bool noImageUpdate,
++  uint64_t captureTime, uint64_t postProcessStart)
++{
++  D3D11_TEXTURE2D_DESC desc = {};
++  texture->GetDesc(&desc);
++  // An unsupported format was logged once and its frames are skipped.
++  if (!m_d3d11Processor->Configure(desc))
++    return m_d3d11Processor->Refused();
++
++  const D12FrameFormat& format = m_d3d11Processor->GetFrameFormat();
++  QueueGraph(format, format);
++  CfgGraph();
++
++  if (!noImageUpdate)
++    m_transport.ObserveFrame(postProcessStart);
++
++  return m_d3d11Processor->SubmitTexture(texture, dirtyRects,
++    dirtyRectCount, noImageUpdate, captureTime, postProcessStart);
++}
++
+ static const uint64_t PUBLISH_RETRY_NS = 1000000ULL;
+ 
+ static bool ArmPublishTimer(HANDLE timer, uint64_t delay)
+@@ -893,26 +1000,33 @@ void CSwapChainProcessor::PublisherThread()
+     DEBUG_WARN("Failed to raise publisher MMCSS priority: %lu",
+       GetLastError());
+ 
++  // Fixed for the thread's lifetime. A D3D11 fallback after start leaves the
++  // D3D12 processor here; it never has a ready frame, and cadence misses are
++  // suppressed because the D3D11 path publishes immediately.
++  CFrameProcessor * const processor = m_frameProcessor ?
++    m_frameProcessor.get() :
++    static_cast<CFrameProcessor *>(m_d3d11Processor.get());
++
+   const HANDLE scheduleEvent = m_transport.GetFrameScheduleEvent();
+   HANDLE idleHandles[] =
+   {
+     m_terminateEvent.Get(),
+-    m_frameProcessor->GetReadyEvent(),
++    processor->GetReadyEvent(),
+     scheduleEvent,
+   };
+   HANDLE timerHandles[] =
+   {
+     m_terminateEvent.Get(),
+-    m_frameProcessor->GetReadyEvent(),
++    processor->GetReadyEvent(),
+     scheduleEvent,
+     m_publishTimer.Get(),
+   };
+-  const bool cadenceEnabled = m_frameProcessor->UsesCadence();
++  const bool cadenceEnabled = processor->UsesCadence();
+ 
+   for (;;)
+   {
+     const uint64_t now = CFrameScheduler::Nanotime();
+-    const bool ready = m_frameProcessor->HasReadyFrame();
++    const bool ready = processor->HasReadyFrame();
+     FramePlan plan = {};
+     const bool due = m_transport.GetFramePlan(now, ready, plan);
+ 
+@@ -922,7 +1036,7 @@ void CSwapChainProcessor::PublisherThread()
+     if (due && ready)
+     {
+       const uint64_t publishStart = CFrameScheduler::Nanotime();
+-      if (m_frameProcessor->Publish(plan, publishStart))
++      if (processor->Publish(plan, publishStart))
+         continue;
+       const uint64_t retry = publishStart + PUBLISH_RETRY_NS;
+       if (!plan.nextWake || retry < plan.nextWake)
+@@ -931,7 +1045,8 @@ void CSwapChainProcessor::PublisherThread()
+ 
+     uint64_t current = CFrameScheduler::Nanotime();
+     bool missed = false;
+-    if (due && !ready && cadenceEnabled)
++    if (due && !ready && cadenceEnabled &&
++        !Atomic::Load(m_d3d11Active, std::memory_order_acquire))
+     {
+       for (unsigned i = 0; i < plan.count; ++i)
+       {
+diff --git a/idd/LGIdd/capture/CSwapChainProcessor.h b/idd/LGIdd/capture/CSwapChainProcessor.h
+index 5d9e1d41..7cb66c9e 100644
+--- a/idd/LGIdd/capture/CSwapChainProcessor.h
++++ b/idd/LGIdd/capture/CSwapChainProcessor.h
+@@ -28,6 +28,7 @@
+ #include "capture/CFrameExec.h"
+ #include "capture/CFrameGraph.h"
+ #include "capture/CFrameProcessor.h"
++#include "capture/CD3D11FrameProcessor.h"
+ #include "postprocess/D12FrameFormat.h"
+ #include "postprocess/CPostProcessor.h"
+ 
+@@ -68,6 +69,12 @@ private:
+   uint64_t                         m_graphRetryAt    = 0;
+   CPostProcessor                   m_postProcessors[CAPTURE_PIPELINE_SLOTS];
+   std::unique_ptr<CFrameProcessor> m_frameProcessor;
++  // Set when this swap chain runs the D3D11-only frame path, either from the
++  // start (FramePath, feature level, D3D12 failure) or after D3D12 interop
++  // failed on the first frame. Then it replaces m_frameProcessor for frames.
++  std::unique_ptr<CD3D11FrameProcessor> m_d3d11Processor;
++  std::atomic<bool>                m_d3d11Active     { false };
++  bool                             m_interopVerified = false;
+   // Reconfiguration is exclusive while per-candidate recording is shared.
+   CSRWLock                         m_pipelineLock;
+ 
+@@ -92,6 +99,9 @@ private:
+   void SwapChainThread();
+   void SwapChainThreadCore();
+   bool InitializePipeline();
++  bool InitializeD3D11Pipeline(const char * reason);
++  bool StartD3D11Path(const char * reason);
++  bool StartPublisher();
+ 
+   static DWORD CALLBACK _PublisherThread(LPVOID arg);
+   void PublisherThread();
+@@ -110,6 +120,9 @@ private:
+     unsigned dirtyRectCount, unsigned moveRegionCount,
+     DXGI_COLOR_SPACE_TYPE colorSpace, UINT sdrWhiteLevel,
+     uint64_t captureStart, bool duplicateFrame);
++  bool SwapChainNewFrameD3D11(ID3D11Texture2D * texture,
++    const RECT dirtyRects[], unsigned dirtyRectCount, bool noImageUpdate,
++    uint64_t captureTime, uint64_t postProcessStart);
+ 
+ public:
+   CSwapChainProcessor(CMonitorContext * monitorContext,
+diff --git a/idd/LGIdd/config/CSettings.h b/idd/LGIdd/config/CSettings.h
+index 7b5c526d..d4874d23 100644
+--- a/idd/LGIdd/config/CSettings.h
++++ b/idd/LGIdd/config/CSettings.h
+@@ -126,6 +126,21 @@ class CSettings
+       return ReadBoolValue(L"ForceIndirectCopy");
+     }
+ 
++    enum : DWORD
++    {
++      FRAME_PATH_AUTO  = 0,
++      FRAME_PATH_D3D12 = 1,
++      FRAME_PATH_D3D11 = 2,
++    };
++
++    // FramePath: 0 = auto (D3D12 pipeline, D3D11 fallback), 1 = D3D12 only,
++    // 2 = D3D11 only. Unknown values select auto.
++    static DWORD GetFramePath()
++    {
++      const DWORD path = ReadDWORDValue(L"FramePath", FRAME_PATH_AUTO);
++      return path > FRAME_PATH_D3D11 ? (DWORD)FRAME_PATH_AUTO : path;
++    }
++
+   private:
+     static const wchar_t * RegistryKey()
+     {
+diff --git a/idd/LGIdd/d3d/CD3D11Device.cpp b/idd/LGIdd/d3d/CD3D11Device.cpp
+index 600fb497..82bd68e3 100644
+--- a/idd/LGIdd/d3d/CD3D11Device.cpp
++++ b/idd/LGIdd/d3d/CD3D11Device.cpp
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "d3d/CD3D11Device.h"
++#include "config/CSettings.h"
+ #include "CDebug.h"
+ 
+ HRESULT CD3D11Device::Init()
+@@ -38,11 +39,16 @@ HRESULT CD3D11Device::Init()
+ 
+   m_isSoftware = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+   
+-  // only 11.1 supports DX12 interoperabillity
++  // only 11.1 supports DX12 interoperabillity; 11.0 is accepted for the
++  // D3D11-only frame path (FramePath auto or D3D11)
+   static const D3D_FEATURE_LEVEL featureLevels[] =
+   {
+-    D3D_FEATURE_LEVEL_11_1
++    D3D_FEATURE_LEVEL_11_1,
++    D3D_FEATURE_LEVEL_11_0
+   };
++  const UINT featureLevelCount =
++    CSettings::GetFramePath() == CSettings::FRAME_PATH_D3D12 ?
++      1 : (UINT)ARRAYSIZE(featureLevels);
+   D3D_FEATURE_LEVEL featureLevel;
+ 
+   ComPtr<ID3D11Device> device;
+@@ -55,7 +61,7 @@ HRESULT CD3D11Device::Init()
+     nullptr,
+     flags,
+     featureLevels,
+-    ARRAYSIZE(featureLevels),
++    featureLevelCount,
+     D3D11_SDK_VERSION,
+     &device,
+     &featureLevel,
+@@ -64,6 +70,7 @@ HRESULT CD3D11Device::Init()
+     return hr;
+ 
+   DEBUG_INFO("Feature Level: 0x%x", featureLevel);
++  m_featureLevel = featureLevel;
+ 
+   hr = device.As(&m_device);
+   if (FAILED(hr))
+diff --git a/idd/LGIdd/d3d/CD3D11Device.h b/idd/LGIdd/d3d/CD3D11Device.h
+index 8c668479..92ae670c 100644
+--- a/idd/LGIdd/d3d/CD3D11Device.h
++++ b/idd/LGIdd/d3d/CD3D11Device.h
+@@ -38,6 +38,7 @@ private:
+   ComPtr<ID3D11DeviceContext4> m_context;
+   bool                         m_isSoftware = false;
+   bool                         m_video      = false;
++  D3D_FEATURE_LEVEL            m_featureLevel = (D3D_FEATURE_LEVEL)0;
+ 
+ public:
+   CD3D11Device(LUID adapterLuid, bool video = false) :
+@@ -60,4 +61,5 @@ public:
+ 
+   bool IsSoftware() { return m_isSoftware; }
+   bool IsVideo() const { return m_video; }
++  D3D_FEATURE_LEVEL GetFeatureLevel() const { return m_featureLevel; }
+ };
+diff --git a/idd/LGIdd/display/CDeviceContext.cpp b/idd/LGIdd/display/CDeviceContext.cpp
+index 8f41a440..54a77b13 100644
+--- a/idd/LGIdd/display/CDeviceContext.cpp
++++ b/idd/LGIdd/display/CDeviceContext.cpp
+@@ -142,13 +142,18 @@ void CDeviceContext::QueryIddCxCapabilities()
+ 
+   m_hasIddCx110DDIs =
+     m_iddCxVersion >= IDDCX_VERSION_1_10 && hasIddCx110DDIs;
+-  m_canProcessFP16 = !m_softwareMode && m_hasIddCx110DDIs;
++  // The D3D11-only frame path cannot process FP16 swap chains.
++  const bool d3d11Only =
++    CSettings::GetFramePath() == CSettings::FRAME_PATH_D3D11;
++  m_canProcessFP16 = !m_softwareMode && m_hasIddCx110DDIs && !d3d11Only;
+ 
+   DEBUG_INFO("IddCx version: 0x%04x", m_iddCxVersion);
+   DEBUG_INFO("IddCx 1.10 HDR/WCG DDIs: %s",
+     m_hasIddCx110DDIs ? "available" : "unavailable");
+   if (m_softwareMode && m_hasIddCx110DDIs)
+     DEBUG_INFO("HDR/WCG disabled for software rendering");
++  else if (d3d11Only && m_hasIddCx110DDIs)
++    DEBUG_INFO("HDR/WCG disabled for the D3D11 frame path (FramePath=2)");
+ }
+ 
+ void CDeviceContext::ScheduleInitRetry()

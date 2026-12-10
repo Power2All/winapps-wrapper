@@ -1,0 +1,297 @@
+diff --git a/client/displayservers/Wayland/desktops/xdg/xdg.c b/client/displayservers/Wayland/desktops/xdg/xdg.c
+index 7befe8bb..9589741d 100644
+--- a/client/displayservers/Wayland/desktops/xdg/xdg.c
++++ b/client/displayservers/Wayland/desktops/xdg/xdg.c
+@@ -105,6 +105,7 @@ static void xdgToplevelConfigure(void * data, struct xdg_toplevel * xdgToplevel,
+   state.fullscreen = false;
+   state.floating   = true;
+   bool maximized   = false;
++  bool resizing    = false;
+ 
+   enum xdg_toplevel_state * s;
+   wl_array_for_each(s, states)
+@@ -118,6 +119,10 @@ static void xdgToplevelConfigure(void * data, struct xdg_toplevel * xdgToplevel,
+         if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED)
+           maximized = true;
+         // fallthrough
++      case XDG_TOPLEVEL_STATE_RESIZING:
++        resizing = true;
++        break;
++
+       case XDG_TOPLEVEL_STATE_TILED_LEFT:
+       case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+       case XDG_TOPLEVEL_STATE_TILED_TOP:
+@@ -132,6 +137,8 @@ static void xdgToplevelConfigure(void * data, struct xdg_toplevel * xdgToplevel,
+ 
+   // The app in the guest follows (seamless windows; its own maximize button
+   // then shows the right state).
++  app_setResizing(resizing);
++
+   if (maximized != state.maximized)
+   {
+     state.maximized = maximized;
+diff --git a/client/include/app.h b/client/include/app.h
+index 2d4c842c..46d7aabf 100644
+--- a/client/include/app.h
++++ b/client/include/app.h
+@@ -97,6 +97,8 @@ void app_handleCloseEvent(void);
+ /* The window changed state (LG_WINDOW_* in interface/transport.h): tell the
+  * guest, whose app follows (seamless windows) */
+ void app_sendWindowState(uint32_t state);
++// the window manager is resizing the window interactively (a drag)
++void app_setResizing(bool resizing);
+ void app_handleRenderEvent(const uint64_t timeUs);
+ void app_handleFramePresented(uint64_t frameToken, uint64_t presentTime,
+     bool valid);
+diff --git a/client/src/app.c b/client/src/app.c
+index 679b84ec..c21179de 100644
+--- a/client/src/app.c
++++ b/client/src/app.c
+@@ -389,6 +389,11 @@ void app_sendWindowState(uint32_t state)
+   core_sendWindowState(state);
+ }
+ 
++void app_setResizing(bool resizing)
++{
++  core_setResizing(resizing);
++}
++
+ void app_handleButtonPressInternal(int button)
+ {
+   // On a seamless window's edge: the window manager resizes it.
+diff --git a/client/src/core.c b/client/src/core.c
+index 76ffc91d..df70fcd7 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -638,6 +638,7 @@ static void cropRequestFrameSize(void)
+   g_state.crop.reqW     = w;
+   g_state.crop.reqH     = h;
+   g_state.crop.reqScale = scale;
++  g_state.crop.reqAt    = microtime();
+   const LG_TransportControl control =
+   {
+     .type       = LG_TRANSPORT_CONTROL_WINDOW_RESIZE,
+@@ -650,6 +651,20 @@ static void cropRequestFrameSize(void)
+     DEBUG_WARN("Window-resize control failed with status %d", status);
+ }
+ 
++// How long after asking for a frame size the app's reports are taken as it
++// catching up, not as a size of its own.
++#define CROP_SETTLE_US (500 * 1000ULL)
++
++// The drag ended: the app gets this window's final size, exactly.
++void core_setResizing(bool resizing)
++{
++  if (atomic_exchange(&g_state.crop.resizing, resizing) == resizing ||
++      resizing || !g_params.cropToWindow)
++    return;
++  g_state.crop.reqW = 0;
++  cropRequestFrameSize();
++}
++
+ // The launcher waits for windows during an app's first seconds (splash
+ // screens); after that, an app window that goes away closes this one.
+ #define CROP_STARTUP_US (10 * 1000000ULL)
+@@ -685,7 +700,12 @@ void core_handleGuestWindowRect(int x, int y, int w, int h)
+   // minimum): this window follows it. Maximized, the window manager sets this
+   // window's size and the app gets it, after Windows maximized it to its
+   // monitor (the helper resizes a maximized app too).
++  // Not while this window is being resized, or just after asking: a size that
++  // arrives then is one the app is still catching up through, and following
++  // it would fight the drag.
+   if (!atomic_load(&g_state.crop.maximized) && !sized &&
++      !atomic_load(&g_state.crop.resizing) &&
++      microtime() - g_state.crop.reqAt > CROP_SETTLE_US &&
+       (w != g_state.crop.reqW || h != g_state.crop.reqH))
+   {
+     g_state.crop.reqW = w;
+@@ -732,6 +752,9 @@ void core_updatePositionInfo(void)
+       }
+     };
+     lgMessage_post(&msg);
++    // the guest monitor's scale follows this window's screen (the helper
++    // only scales a monitor whose app it doesn't crop)
++    cropRequestFrameSize();
+   }
+ 
+   if (!g_state.haveSrcSize)
+diff --git a/client/src/core.h b/client/src/core.h
+index 9d59b1c6..f1f24302 100644
+--- a/client/src/core.h
++++ b/client/src/core.h
+@@ -63,4 +63,5 @@ bool core_nativeCursor(void);
+ void core_nativeCursorShape(LG_RendererCursor type, int w, int h, int pitch,
+     const uint8_t * data);
+ void core_nativeCursorState(bool visible, int hx, int hy);
++void core_setResizing(bool resizing);
+ #endif
+diff --git a/client/src/main.h b/client/src/main.h
+index df750d50..9c54a35b 100644
+--- a/client/src/main.h
++++ b/client/src/main.h
+@@ -161,6 +161,10 @@ struct AppState
+      * (microtime; 0: not) */
+     uint64_t shownAt;
+     _Atomic(uint64_t) goneAt;
++    /* the window manager is resizing this window (a drag), and when a frame
++     * size was last asked for (microtime) */
++    _Atomic(bool) resizing;
++    uint64_t reqAt;
+   }
+   crop;
+   bool                 posInfoValid;
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index 6437fc0c..43789a37 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -1535,6 +1535,7 @@ void CPipeClient::PollAppWindows()
+     }
+     if (!hwnd)
+       continue;
++    ApplyResizeLocked(slot);
+     ReportWindowStateLocked(slot);
+     ReportWindowRectLocked(slot);  // catches anything the hook missed
+   }
+@@ -1570,7 +1571,10 @@ void CPipeClient::ReportWindowStateLocked(uint32_t slot)
+ // (out of context, on this thread's loop: call from the main thread).
+ void CPipeClient::TrackAppWindowLocked(uint32_t slot, HWND hwnd)
+ {
+-  m_appWindow[slot] = hwnd;
++  m_appWindow[slot]    = hwnd;
++  m_resizeWant[slot]   = {};
++  m_resizeSent[slot]   = {};
++  m_resizePosted[slot] = 0;
+   if (m_appWindowHook[slot])
+   {
+     UnhookWinEvent(m_appWindowHook[slot]);
+@@ -1594,6 +1598,8 @@ void CPipeClient::OnAppWindowLocation(HWND hwnd)
+   for (uint32_t slot = 1; slot < LGPipeMsg::MAX_SLOTS; ++slot)
+     if (m_appWindow[slot] == hwnd)
+     {
++      m_resizePosted[slot] = 0;  // the app took the last resize: the newest next
++      ApplyResizeLocked(slot);
+       ReportWindowStateLocked(slot);
+       ReportWindowRectLocked(slot);
+     }
+@@ -1646,12 +1652,12 @@ void CPipeClient::ReportWindowRectLocked(uint32_t slot)
+ // so a hung app can't stall the pipe; the location hook reports the result.
+ void CPipeClient::HandleWindowResize(const LGPipeMsg& msg)
+ {
++  // Slot 0 (the desktop) only takes the scale: its windows are Windows' own.
+   const uint32_t slot = msg.displayLayout.slot;
+-  if (slot == 0 || slot >= LGPipeMsg::MAX_SLOTS ||
++  if (slot >= LGPipeMsg::MAX_SLOTS ||
+       msg.displayLayout.width <= 0 || msg.displayLayout.height <= 0)
+     return;
+ 
+-  RECT monitor = {};
+   std::wstring device;
+   bool known = false;
+   {
+@@ -1659,9 +1665,8 @@ void CPipeClient::HandleWindowResize(const LGPipeMsg& msg)
+     for (const LGLayoutMonitor& m : m_layout)
+       if (m.slot == slot)
+       {
+-        monitor = m.rect;
+-        device  = m.device;
+-        known   = true;
++        device = m.device;
++        known  = true;
+       }
+   }
+ 
+@@ -1677,31 +1682,66 @@ void CPipeClient::HandleWindowResize(const LGPipeMsg& msg)
+       DEBUG_WARN("Failed to set monitor %u to %u%% scale", slot, scale);
+   }
+ 
++  if (slot == 0)
++    return;
+   CSRWExclusiveLock lock(m_appWindowLock);
++  m_resizeWant[slot] = { msg.displayLayout.width, msg.displayLayout.height };
++  ApplyResizeLocked(slot);
++}
++
++// Posts the newest asked-for frame size, unless the app is still busy with
++// the last one (its location change, or a second, ends that) or already has
++// it. A size the app didn't take (its minimum) isn't asked again.
++void CPipeClient::ApplyResizeLocked(uint32_t slot)
++{
++  const SIZE want = m_resizeWant[slot];
+   const HWND hwnd = m_appWindow[slot];
+-  if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd))
++  if (!want.cx || !want.cy || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd))
++    return;
++  const ULONGLONG now = GetTickCount64();
++  if (m_resizePosted[slot] && now - m_resizePosted[slot] < 1000)
+     return;
++  m_resizePosted[slot] = 0;
+ 
++  RECT monitor = {};
++  bool known = false;
++  {
++    CSRWSharedLock layoutLock(m_layoutLock);
++    for (const LGLayoutMonitor& m : m_layout)
++      if (m.slot == slot)
++      {
++        monitor = m.rect;
++        known   = true;
++      }
++  }
+   RECT window, frame;
+   if (!known || !GetWindowRect(hwnd, &window) ||
+       FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+         &frame, sizeof(frame))))
+     return;
+ 
++  const LONG frameW = frame.right - frame.left, frameH = frame.bottom - frame.top;
++  if ((frameW == want.cx && frameH == want.cy) ||
++      (want.cx == m_resizeSent[slot].cx && want.cy == m_resizeSent[slot].cy))
++  {
++    m_resizeWant[slot] = {};
++    return;
++  }
++
+   // The window grows by what the visible frame (without the invisible resize
+   // borders) lacks. A maximized app stays maximized where Windows put it, but
+   // takes the size of its maximized Linux window (the Linux screen's, not
+   // this monitor's); any other has its frame's top left on the monitor's.
+-  const LONG width  = window.right  - window.left +
+-    msg.displayLayout.width  - (frame.right  - frame.left);
+-  const LONG height = window.bottom - window.top  +
+-    msg.displayLayout.height - (frame.bottom - frame.top);
++  // Async, so a hung app can't stall this thread.
+   const bool zoomed = IsZoomed(hwnd);
+   SetWindowPos(hwnd, nullptr,
+     zoomed ? window.left : monitor.left - (frame.left - window.left),
+     zoomed ? window.top  : monitor.top  - (frame.top  - window.top ),
+-    width, height,
++    window.right  - window.left + want.cx - frameW,
++    window.bottom - window.top  + want.cy - frameH,
+     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
++  m_resizeSent[slot]   = want;
++  m_resizePosted[slot] = now;
+ }
+ 
+ void CPipeClient::HandleWindowState(const LGPipeMsg& msg)
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index 92dac1df..b7ba30e4 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -109,10 +109,17 @@ private:
+   RECT          m_appWindowRect[LGPipeMsg::MAX_SLOTS] = {};
+   // the scale (percent) last set on each app monitor, 0: not yet
+   uint32_t      m_monitorScale[LGPipeMsg::MAX_SLOTS] = {};
++  // Seamless crop resizes, newest wins (a slow app never builds a backlog):
++  // the frame size asked for, the last one posted, and when (0: none in
++  // flight; the app's next location change ends it).
++  SIZE          m_resizeWant  [LGPipeMsg::MAX_SLOTS] = {};
++  SIZE          m_resizeSent  [LGPipeMsg::MAX_SLOTS] = {};
++  ULONGLONG     m_resizePosted[LGPipeMsg::MAX_SLOTS] = {};
+   HWINEVENTHOOK m_appWindowHook[LGPipeMsg::MAX_SLOTS] = {};
+   HWND FindAppWindow(uint32_t slot);
+   void SendWindowEvent(uint32_t slot, uint32_t kind);
+   void ReportWindowStateLocked(uint32_t slot);
++  void ApplyResizeLocked(uint32_t slot);
+   void ReportWindowRectLocked(uint32_t slot);
+   void TrackAppWindowLocked(uint32_t slot, HWND hwnd);
+   void HandleWindowResize(const LGPipeMsg& msg);

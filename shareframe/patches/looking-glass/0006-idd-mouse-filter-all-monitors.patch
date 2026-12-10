@@ -1,0 +1,281 @@
+diff --git a/idd/LGMouFilter/LGMouFilter.c b/idd/LGMouFilter/LGMouFilter.c
+new file mode 100644
+index 00000000..588bd581
+--- /dev/null
++++ b/idd/LGMouFilter/LGMouFilter.c
+@@ -0,0 +1,131 @@
++/**
++ * Looking Glass
++ * Copyright © 2017-2026 The Looking Glass Authors
++ * https://looking-glass.io
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the Free
++ * Software Foundation; either version 2 of the License, or (at your option)
++ * any later version.
++ */
++
++/*
++ * Upper filter (between mouhid and mouclass) for the Looking Glass absolute
++ * mouse, HID\LGInput&Col01. Windows maps an absolute mouse onto the primary
++ * monitor only; marking its packets MOUSE_VIRTUAL_DESKTOP makes the range
++ * span every monitor, which is what the IDD's per-monitor pointer mapping
++ * assumes. Based on the WDK moufiltr sample.
++ */
++
++#include <ntddk.h>
++#include <wdf.h>
++#include <ntddmou.h>
++#include <kbdmou.h>
++
++typedef struct
++{
++  CONNECT_DATA upper;
++}
++FILTER_CONTEXT;
++WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FILTER_CONTEXT, GetContext)
++
++DRIVER_INITIALIZE DriverEntry;
++static EVT_WDF_DRIVER_DEVICE_ADD EvtDeviceAdd;
++static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL EvtInternalDeviceControl;
++
++// Runs at DISPATCH_LEVEL, in place of mouclass' service callback.
++static VOID ServiceCallback(PDEVICE_OBJECT deviceObject,
++  PMOUSE_INPUT_DATA start, PMOUSE_INPUT_DATA end, PULONG consumed)
++{
++  FILTER_CONTEXT * ctx =
++    GetContext(WdfWdmDeviceGetWdfDeviceHandle(deviceObject));
++
++  for (PMOUSE_INPUT_DATA data = start; data < end; ++data)
++    if (data->Flags & MOUSE_MOVE_ABSOLUTE)
++      data->Flags |= MOUSE_VIRTUAL_DESKTOP;
++
++  (*(PSERVICE_CALLBACK_ROUTINE)(ULONG_PTR)ctx->upper.ClassService)(
++    ctx->upper.ClassDeviceObject, start, end, consumed);
++}
++
++static VOID EvtInternalDeviceControl(WDFQUEUE queue, WDFREQUEST request,
++  size_t outputLength, size_t inputLength, ULONG ioControlCode)
++{
++  UNREFERENCED_PARAMETER(outputLength);
++  UNREFERENCED_PARAMETER(inputLength);
++
++  WDFDEVICE        device = WdfIoQueueGetDevice(queue);
++  FILTER_CONTEXT * ctx    = GetContext(device);
++  NTSTATUS         status = STATUS_SUCCESS;
++
++  switch (ioControlCode)
++  {
++    case IOCTL_INTERNAL_MOUSE_CONNECT:
++    {
++      // Only one class driver may connect.
++      if (ctx->upper.ClassService)
++      {
++        status = STATUS_SHARING_VIOLATION;
++        break;
++      }
++
++      PCONNECT_DATA connect;
++      status = WdfRequestRetrieveInputBuffer(request, sizeof(CONNECT_DATA),
++        (PVOID *)&connect, NULL);
++      if (!NT_SUCCESS(status))
++        break;
++
++      ctx->upper                 = *connect;
++      connect->ClassDeviceObject = WdfDeviceWdmGetDeviceObject(device);
++      connect->ClassService      = (PVOID)(ULONG_PTR)ServiceCallback;
++      break;
++    }
++
++    case IOCTL_INTERNAL_MOUSE_DISCONNECT:
++      // As in moufiltr: the port driver never sends it.
++      status = STATUS_NOT_IMPLEMENTED;
++      break;
++  }
++
++  if (!NT_SUCCESS(status))
++  {
++    WdfRequestComplete(request, status);
++    return;
++  }
++
++  WDF_REQUEST_SEND_OPTIONS options;
++  WDF_REQUEST_SEND_OPTIONS_INIT(&options,
++    WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
++  if (!WdfRequestSend(request, WdfDeviceGetIoTarget(device), &options))
++    WdfRequestComplete(request, WdfRequestGetStatus(request));
++}
++
++static NTSTATUS EvtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
++{
++  UNREFERENCED_PARAMETER(driver);
++
++  WdfFdoInitSetFilter(init);
++  WdfDeviceInitSetDeviceType(init, FILE_DEVICE_MOUSE);
++
++  WDF_OBJECT_ATTRIBUTES attributes;
++  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, FILTER_CONTEXT);
++
++  WDFDEVICE device;
++  NTSTATUS status = WdfDeviceCreate(&init, &attributes, &device);
++  if (!NT_SUCCESS(status))
++    return status;
++
++  WDF_IO_QUEUE_CONFIG config;
++  WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&config, WdfIoQueueDispatchParallel);
++  config.EvtIoInternalDeviceControl = EvtInternalDeviceControl;
++  return WdfIoQueueCreate(device, &config, WDF_NO_OBJECT_ATTRIBUTES,
++    WDF_NO_HANDLE);
++}
++
++NTSTATUS DriverEntry(PDRIVER_OBJECT driverObject, PUNICODE_STRING registryPath)
++{
++  WDF_DRIVER_CONFIG config;
++  WDF_DRIVER_CONFIG_INIT(&config, EvtDeviceAdd);
++  return WdfDriverCreate(driverObject, registryPath, WDF_NO_OBJECT_ATTRIBUTES,
++    &config, WDF_NO_HANDLE);
++}
+diff --git a/idd/LGMouFilter/LGMouFilter.inf b/idd/LGMouFilter/LGMouFilter.inf
+new file mode 100644
+index 00000000..2ce58290
+--- /dev/null
++++ b/idd/LGMouFilter/LGMouFilter.inf
+@@ -0,0 +1,70 @@
++;
++; LGMouFilter.inf: spans the Looking Glass absolute mouse (HID\LGInput&Col01)
++; across every monitor. Installs Windows' HID mouse stack (msmouse.inf) for the
++; device with LGMouFilter as an upper filter.
++;   pnputil /add-driver LGMouFilter.inf /install
++;
++
++[Version]
++Signature   = "$WINDOWS NT$"
++Class       = Mouse
++ClassGUID   = {4D36E96F-E325-11CE-BFC1-08002BE10318}
++Provider    = %Provider%
++CatalogFile = LGMouFilter.cat
++DriverVer   =
++PnpLockdown = 1
++
++[DestinationDirs]
++DefaultDestDir = 13
++
++[SourceDisksNames]
++1 = %DiskName%
++
++[SourceDisksFiles]
++LGMouFilter.sys = 1
++
++[Manufacturer]
++%Provider% = Std, NT$ARCH$.10.0...16299
++
++[Std.NT$ARCH$.10.0...16299]
++%DeviceDesc% = LGMouFilter, HID\LGInput&Col01
++
++[LGMouFilter.NT]
++Include   = msmouse.inf
++Needs     = HID_Mouse_Inst.NT
++CopyFiles = LGMouFilter.CopyFiles
++
++[LGMouFilter.CopyFiles]
++LGMouFilter.sys
++
++[LGMouFilter.NT.HW]
++Include = msmouse.inf
++Needs   = HID_Mouse_Inst.NT.HW
++AddReg  = LGMouFilter.HW.AddReg
++
++[LGMouFilter.HW.AddReg]
++HKR,,"UpperFilters",0x00010000,"LGMouFilter"
++
++[LGMouFilter.NT.Services]
++Include    = msmouse.inf
++Needs      = HID_Mouse_Inst.NT.Services
++AddService = LGMouFilter,,LGMouFilter_Service
++
++[LGMouFilter_Service]
++DisplayName   = %ServiceDesc%
++ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
++StartType     = 3 ; SERVICE_DEMAND_START
++ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
++ServiceBinary = %13%\LGMouFilter.sys
++
++[LGMouFilter.NT.Wdf]
++KmdfService = LGMouFilter, LGMouFilter_WdfSection
++
++[LGMouFilter_WdfSection]
++KmdfLibraryVersion = $KMDFVERSION$
++
++[Strings]
++Provider    = "Looking Glass"
++DiskName    = "Looking Glass Mouse Filter Disk"
++DeviceDesc  = "Looking Glass Mouse (all monitors)"
++ServiceDesc = "Looking Glass Mouse Filter"
+diff --git a/idd/LGMouFilter/LGMouFilter.vcxproj b/idd/LGMouFilter/LGMouFilter.vcxproj
+new file mode 100644
+index 00000000..7471255a
+--- /dev/null
++++ b/idd/LGMouFilter/LGMouFilter.vcxproj
+@@ -0,0 +1,62 @@
++<?xml version="1.0" encoding="utf-8"?>
++<Project DefaultTargets="Build" ToolsVersion="12.0"
++  xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
++  <ItemGroup Label="ProjectConfigurations">
++    <ProjectConfiguration Include="Debug|x64">
++      <Configuration>Debug</Configuration>
++      <Platform>x64</Platform>
++    </ProjectConfiguration>
++    <ProjectConfiguration Include="Release|x64">
++      <Configuration>Release</Configuration>
++      <Platform>x64</Platform>
++    </ProjectConfiguration>
++  </ItemGroup>
++  <ItemGroup>
++    <ClCompile Include="LGMouFilter.c" />
++  </ItemGroup>
++  <ItemGroup>
++    <Inf Include="LGMouFilter.inf" />
++  </ItemGroup>
++  <ItemGroup>
++    <FilesToPackage Include="$(TargetPath)" />
++  </ItemGroup>
++  <PropertyGroup Label="Globals">
++    <ProjectGuid>{6B0F3C1E-5A8D-4E2B-9C47-2F1D8A6E3B90}</ProjectGuid>
++    <RootNamespace>LGMouFilter</RootNamespace>
++    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
++    <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
++    <Platform Condition="'$(Platform)' == ''">x64</Platform>
++  </PropertyGroup>
++  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
++  <PropertyGroup Label="Configuration">
++    <TargetVersion>Windows10</TargetVersion>
++    <DriverTargetPlatform>Universal</DriverTargetPlatform>
++    <DriverType>KMDF</DriverType>
++    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
++    <ConfigurationType>Driver</ConfigurationType>
++    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
++    <KMDF_VERSION_MINOR>15</KMDF_VERSION_MINOR>
++    <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
++  </PropertyGroup>
++  <PropertyGroup Condition="'$(Configuration)' == 'Debug'" Label="Configuration">
++    <UseDebugLibraries>true</UseDebugLibraries>
++  </PropertyGroup>
++  <PropertyGroup Condition="'$(Configuration)' == 'Release'" Label="Configuration">
++    <UseDebugLibraries>false</UseDebugLibraries>
++  </PropertyGroup>
++  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
++  <PropertyGroup>
++    <TargetName>LGMouFilter</TargetName>
++    <Inf2CatUseLocalTime>true</Inf2CatUseLocalTime>
++  </PropertyGroup>
++  <ItemDefinitionGroup>
++    <ClCompile>
++      <WarningLevel>Level4</WarningLevel>
++      <TreatWarningAsError>true</TreatWarningAsError>
++    </ClCompile>
++    <DriverSign>
++      <FileDigestAlgorithm>SHA256</FileDigestAlgorithm>
++    </DriverSign>
++  </ItemDefinitionGroup>
++  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
++</Project>

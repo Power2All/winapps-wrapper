@@ -1,0 +1,14 @@
+#!/bin/bash
+# FreeRDP stand-in: an unmodified WinApps shows its apps through Looking Glass when winapps.conf has
+#   FREERDP_COMMAND="<this folder>/lg-freerdp"
+# (WinApps' own setting; the WinApps GUI sets it when you pick Looking Glass). WinApps runs it with FreeRDP's
+# arguments, like FreeRDP; see lookingglass.sh. The name contains "freerdp" (and the #! is bash itself, not env) so
+# WinApps, which knows its viewers by process name, takes it for one.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/winapps/winapps.conf"
+# shellcheck source=/dev/null
+source "$CONFIG"
+VM_NAME="${VM_NAME:-RDPWindows}"
+APPDATA_PATH="$HOME/.local/share/winapps"  # as WinApps has it
+# shellcheck source=lookingglass.sh
+source "$(dirname "$(readlink -f "$0")")/lookingglass.sh"
+waLookingGlass "$@"

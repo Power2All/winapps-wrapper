@@ -1,0 +1,802 @@
+diff --git a/client/displayservers/Wayland/desktops/libdecor/libdecor.c b/client/displayservers/Wayland/desktops/libdecor/libdecor.c
+index 4437c057..e2bb7f96 100644
+--- a/client/displayservers/Wayland/desktops/libdecor/libdecor.c
++++ b/client/displayservers/Wayland/desktops/libdecor/libdecor.c
+@@ -207,6 +207,14 @@ static void libdecor_minimize(void)
+   libdecor_frame_set_minimized(state.libdecorFrame);
+ }
+ 
++static void libdecor_setMaximized(bool maximized)
++{
++  if (maximized)
++    libdecor_frame_set_maximized(state.libdecorFrame);
++  else
++    libdecor_frame_unset_maximized(state.libdecorFrame);
++}
++
+ static void libdecor_moveResize(struct wl_seat * seat, uint32_t serial,
+     uint32_t kind)
+ {
+@@ -293,6 +301,7 @@ WL_DesktopOps WLD_libdecor =
+   .getFullscreen             = libdecor_getFullscreen,
+   .minimize                  = libdecor_minimize,
+   .moveResize                = libdecor_moveResize,
++  .setMaximized              = libdecor_setMaximized,
+   .shellResize               = libdecor_shellResize,
+   .setSize                   = libdecor_setSize,
+   .getSize                   = libdecor_getSize,
+diff --git a/client/displayservers/Wayland/desktops/xdg/xdg.c b/client/displayservers/Wayland/desktops/xdg/xdg.c
+index fdc381c0..7befe8bb 100644
+--- a/client/displayservers/Wayland/desktops/xdg/xdg.c
++++ b/client/displayservers/Wayland/desktops/xdg/xdg.c
+@@ -30,6 +30,7 @@
+ #include <wayland-client.h>
+ 
+ #include "app.h"
++#include "interface/transport.h"
+ #include "common/debug.h"
+ 
+ // Maximum number of fds we can process at once in waylandWait
+@@ -49,6 +50,7 @@ typedef struct XDGState
+   uint32_t resizeSerial;
+   bool fullscreen;
+   bool floating;
++  bool maximized;
+   bool resizable;
+   int displayFd;
+ }
+@@ -102,6 +104,7 @@ static void xdgToplevelConfigure(void * data, struct xdg_toplevel * xdgToplevel,
+ 
+   state.fullscreen = false;
+   state.floating   = true;
++  bool maximized   = false;
+ 
+   enum xdg_toplevel_state * s;
+   wl_array_for_each(s, states)
+@@ -112,6 +115,9 @@ static void xdgToplevelConfigure(void * data, struct xdg_toplevel * xdgToplevel,
+         state.fullscreen = true;
+         // fallthrough
+       case XDG_TOPLEVEL_STATE_MAXIMIZED:
++        if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED)
++          maximized = true;
++        // fallthrough
+       case XDG_TOPLEVEL_STATE_TILED_LEFT:
+       case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+       case XDG_TOPLEVEL_STATE_TILED_TOP:
+@@ -123,6 +129,14 @@ static void xdgToplevelConfigure(void * data, struct xdg_toplevel * xdgToplevel,
+         break;
+     }
+   }
++
++  // The app in the guest follows (seamless windows; its own maximize button
++  // then shows the right state).
++  if (maximized != state.maximized)
++  {
++    state.maximized = maximized;
++    app_sendWindowState(maximized ? LG_WINDOW_MAXIMIZE : LG_WINDOW_RESTORE);
++  }
+ }
+ 
+ static void xdgToplevelClose(void * data, struct xdg_toplevel * xdgToplevel)
+@@ -212,6 +226,14 @@ static void xdg_minimize(void)
+   xdg_toplevel_set_minimized(state.toplevel);
+ }
+ 
++static void xdg_setMaximized(bool maximized)
++{
++  if (maximized)
++    xdg_toplevel_set_maximized(state.toplevel);
++  else
++    xdg_toplevel_unset_maximized(state.toplevel);
++}
++
+ static void xdg_moveResize(struct wl_seat * seat, uint32_t serial,
+     uint32_t kind)
+ {
+@@ -334,6 +356,7 @@ WL_DesktopOps WLD_xdg =
+   .getFullscreen             = xdg_getFullscreen,
+   .minimize                  = xdg_minimize,
+   .moveResize                = xdg_moveResize,
++  .setMaximized              = xdg_setMaximized,
+   .shellResize               = xdg_shellResize,
+   .setSize                   = xdg_setSize,
+   .getSize                   = xdg_getSize,
+diff --git a/client/displayservers/Wayland/interface/desktop.h b/client/displayservers/Wayland/interface/desktop.h
+index f9ba668d..4b2754a1 100644
+--- a/client/displayservers/Wayland/interface/desktop.h
++++ b/client/displayservers/Wayland/interface/desktop.h
+@@ -49,6 +49,8 @@ typedef struct WL_DesktopOps
+   // press with this serial
+   void (*moveResize)(struct wl_seat * seat, uint32_t serial, uint32_t kind);
+ 
++  void (*setMaximized)(bool maximized);
++
+   void (*shellResize)(int w, int h);
+ 
+   void (*setSize)(int w, int h);
+diff --git a/client/displayservers/Wayland/wayland.c b/client/displayservers/Wayland/wayland.c
+index 568932d5..505d2789 100644
+--- a/client/displayservers/Wayland/wayland.c
++++ b/client/displayservers/Wayland/wayland.c
+@@ -303,6 +303,15 @@ static void waylandMinimize(void)
+   wlWm.desktop->minimize();
+ }
+ 
++static void waylandSetMaximized(bool maximized)
++{
++  if (wlWm.desktop->setMaximized)
++  {
++    wlWm.desktop->setMaximized(maximized);
++    wl_display_flush(wlWm.display);
++  }
++}
++
+ static void waylandBeginMoveResize(uint32_t kind)
+ {
+   if (wlWm.desktop->moveResize && wlWm.seat)
+@@ -380,6 +389,7 @@ struct LG_DisplayServerOps LGDS_Wayland =
+   .getFullscreen       = waylandGetFullscreen,
+   .minimize            = waylandMinimize,
+   .beginMoveResize     = waylandBeginMoveResize,
++  .setMaximized        = waylandSetMaximized,
+ 
+   .setHDRImageDesc = waylandHDRCallback,
+ 
+diff --git a/client/include/app.h b/client/include/app.h
+index 7cb59534..2d4c842c 100644
+--- a/client/include/app.h
++++ b/client/include/app.h
+@@ -94,6 +94,9 @@ void app_handleEnterEvent(bool entered);
+ void app_handleGrabEvent(bool active);
+ void app_handleFocusEvent(bool focused);
+ void app_handleCloseEvent(void);
++/* The window changed state (LG_WINDOW_* in interface/transport.h): tell the
++ * guest, whose app follows (seamless windows) */
++void app_sendWindowState(uint32_t state);
+ void app_handleRenderEvent(const uint64_t timeUs);
+ void app_handleFramePresented(uint64_t frameToken, uint64_t presentTime,
+     bool valid);
+diff --git a/client/include/interface/displayserver.h b/client/include/interface/displayserver.h
+index a71d8670..eae3b289 100644
+--- a/client/include/interface/displayserver.h
++++ b/client/include/interface/displayserver.h
+@@ -252,10 +252,13 @@ struct LG_DisplayServerOps
+   void (*minimize)(void);
+ 
+   /* Hand a drag that started in the guest (its title bar or an edge) to the
+-   * window manager: kind is LG_MOVESIZE_MOVE or xdg_toplevel resize_edge bits
++   * window manager: kind is LG_WINDOW_MOVE or xdg_toplevel resize_edge bits
+    * (1 top, 2 bottom, 4 left, 8 right). Optional, may be NULL. */
+   void (*beginMoveResize)(uint32_t kind);
+ 
++  /* Maximize or restore the window. Optional, may be NULL. */
++  void (*setMaximized)(bool maximized);
++
+   /* HDR color management - set display image description.
+    * Optional, if not supported set to NULL.
+    * Returns true on success, false if the description could not be applied
+diff --git a/client/include/interface/transport.h b/client/include/interface/transport.h
+index 75fbb96f..ad6c8d90 100644
+--- a/client/include/interface/transport.h
++++ b/client/include/interface/transport.h
+@@ -360,8 +360,9 @@ enum
+   LG_TRANSPORT_POINTER_SHAPE           = 0x4,
+   LG_TRANSPORT_POINTER_COLOR_TRANSFORM = 0x8,
+   LG_TRANSPORT_POINTER_VISIBLE_VALID   = 0x10,
+-  /* The guest started moving or resizing a window on this monitor: x is the
+-   * kind (LG_MOVESIZE_MOVE or resize edge bits), nothing else is valid */
++  /* The guest started moving or resizing a window on this monitor, or the app
++   * there changed state: x is the kind (LG_WINDOW_MOVE, resize edge bits, or
++   * LG_WINDOW_MINIMIZE/MAXIMIZE/RESTORE), nothing else is valid */
+   LG_TRANSPORT_POINTER_MOVESIZE        = 0x20,
+ };
+ 
+@@ -414,9 +415,23 @@ typedef enum LG_TransportControlType
+   LG_TRANSPORT_CONTROL_SET_CURSOR_POS,
+   LG_TRANSPORT_CONTROL_WINDOW_SIZE,
+   LG_TRANSPORT_CONTROL_FRAME_SCHEDULE,
++  LG_TRANSPORT_CONTROL_WINDOW_STATE,
+ }
+ LG_TransportControlType;
+ 
++/* Seamless app windows, both ways (the IDD helper's LGPipeMsg::WINDOW_*):
++ * the guest's window was dragged (LG_WINDOW_MOVE or resize edge bits 1 top,
++ * 2 bottom, 4 left, 8 right) or changed state; the client's window changed
++ * state or got the keyboard focus (LG_WINDOW_ACTIVATE) */
++enum
++{
++  LG_WINDOW_MOVE     = 0x10,
++  LG_WINDOW_MINIMIZE = 0x20,
++  LG_WINDOW_MAXIMIZE = 0x40,
++  LG_WINDOW_RESTORE  = 0x80,
++  LG_WINDOW_ACTIVATE = 0x100,
++};
++
+ enum
+ {
+   LG_TRANSPORT_FRAME_SCHEDULE_ACTIVE    = 0x1,
+@@ -434,6 +449,7 @@ typedef struct LG_TransportControl
+   {
+     struct { int32_t x, y; } cursorPos;
+     struct { uint32_t width, height; } windowSize;
++    struct { uint32_t state; } windowState;
+     struct
+     {
+       uint32_t                       generation;
+diff --git a/client/src/app.c b/client/src/app.c
+index ce1d7377..74013a82 100644
+--- a/client/src/app.c
++++ b/client/src/app.c
+@@ -275,6 +275,11 @@ void app_handleFocusEvent(bool focused)
+ 
+   g_state.focused            = focused;
+   g_cursor.motionValid       = false;
++
++  // Keyboard input goes to Windows' foreground window: on an app monitor it
++  // becomes this window's app (the guest ignores this for the desktop one).
++  if (focused)
++    core_sendWindowState(LG_WINDOW_ACTIVATE);
+   const bool inputWasEnabled = core_inputEnabled();
+ 
+   // release any imgui buttons/keys if we lost focus
+@@ -379,6 +384,11 @@ static int mapInputToImGuiButton(uint32_t button)
+   return -1;
+ }
+ 
++void app_sendWindowState(uint32_t state)
++{
++  core_sendWindowState(state);
++}
++
+ void app_handleButtonPressInternal(int button)
+ {
+   g_cursor.buttons |= (1U << button);
+diff --git a/client/src/core.c b/client/src/core.c
+index 241974d6..10301fa0 100644
+--- a/client/src/core.c
++++ b/client/src/core.c
+@@ -785,8 +785,41 @@ void core_handleMouseAbsolute(void)
+ // bar to maximize, keeps working there).
+ #define MOVESIZE_DRAG_PX 4.0
+ 
++void core_sendWindowState(uint32_t state)
++{
++  if (!g_state.transport.handle)
++    return;
++
++  const LG_TransportControl control =
++  {
++    .type        = LG_TRANSPORT_CONTROL_WINDOW_STATE,
++    .windowState = { .state = state },
++  };
++  LG_TransportControlToken token;
++  const LG_TransportStatus status = g_state.transport.ops->sendControl(
++      g_state.transport.handle, &control, &token);
++  if (status != LG_TRANSPORT_OK && status != LG_TRANSPORT_UNAVAILABLE)
++    DEBUG_WARN("Window-state control failed with status %d", status);
++}
++
+ void core_handleGuestMoveSize(uint32_t kind)
+ {
++  // The app changed state in Windows (its own buttons, a double click on its
++  // title bar): this window does the same.
++  switch (kind)
++  {
++    case LG_WINDOW_MINIMIZE:
++      if (g_state.ds->minimize)
++        g_state.ds->minimize();
++      return;
++
++    case LG_WINDOW_MAXIMIZE:
++    case LG_WINDOW_RESTORE:
++      if (g_state.ds->setMaximized)
++        g_state.ds->setMaximized(kind == LG_WINDOW_MAXIMIZE);
++      return;
++  }
++
+   // Only for a drag of the left button that went down in this window
+   // recently: a keyboard move (Alt+Space) or a stale event is Windows' own.
+   if (!g_state.ds->beginMoveResize || !(g_cursor.buttons & (1U << 1)) ||
+diff --git a/client/src/core.h b/client/src/core.h
+index 40ce31a4..8550b778 100644
+--- a/client/src/core.h
++++ b/client/src/core.h
+@@ -44,6 +44,8 @@ void core_handleMouseAbsolute(void);
+ // The guest started moving or resizing a window from where the left button
+ // went down: the window manager takes the drag once the pointer moves.
+ void core_handleGuestMoveSize(uint32_t kind);
++// Tell the guest this window changed state (LG_WINDOW_*).
++void core_sendWindowState(uint32_t state);
+ void core_handleMousePosition(double x, double y);
+ void core_handleMouseGrabbed(double ex, double ey);
+ void core_handleMouseNormal(double ex, double ey);
+diff --git a/client/transports/LGMP/lgmp.c b/client/transports/LGMP/lgmp.c
+index 0098210c..e01b8329 100644
+--- a/client/transports/LGMP/lgmp.c
++++ b/client/transports/LGMP/lgmp.c
+@@ -49,6 +49,15 @@
+ #define CURSOR_FLAG_MOVESIZE 32
+ #endif
+ 
++// Client to host: this window changed state (LG_WINDOW_*), same ponytail.
++#define KVMFR_MESSAGE_WINDOWSTATE 0x100
++typedef struct KVMFRWindowState
++{
++  KVMFRMessage msg;
++  uint32_t     state;
++}
++KVMFRWindowState;
++
+ #define LGMP_TIMING_SPIN_COUNT 4096
+ #define LGMP_RECOVERY_PROBE_INTERVAL_US 10000U
+ #define LGMP_RECOVERY_PROBE_TIMEOUT_US \
+@@ -2544,6 +2553,16 @@ static LG_TransportStatus lgmp_sendControl(LG_Transport * this,
+       size = sizeof(message);
+       break;
+     }
++    case LG_TRANSPORT_CONTROL_WINDOW_STATE:
++    {
++      const KVMFRWindowState message = {
++        .msg.type = KVMFR_MESSAGE_WINDOWSTATE,
++        .state    = control->windowState.state,
++      };
++      memcpy(buffer, &message, sizeof(message));
++      size = sizeof(message);
++      break;
++    }
+     case LG_TRANSPORT_CONTROL_FRAME_SCHEDULE:
+     {
+       const KVMFRFrameSchedule message = {
+diff --git a/idd/LGCommon/PipeMsg.h b/idd/LGCommon/PipeMsg.h
+index a3b5e317..7c559b12 100644
+--- a/idd/LGCommon/PipeMsg.h
++++ b/idd/LGCommon/PipeMsg.h
+@@ -46,21 +46,29 @@ struct LGPipeMsg
+     CLIPBOARD_RESET,
+     HELLO,
+     DISPLAY_LAYOUT,
+-    WINDOW_MOVESIZE
++    WINDOW_MOVESIZE,
++    WINDOW_STATE
+   }
+   type;
+ 
+   enum : uint32_t
+   {
+     RECOVERY_ACTIVE  = 0x1U,
+-    PROTOCOL_VERSION = 5U,
++    PROTOCOL_VERSION = 6U,
+     // Virtual monitors (slots) of the IDD; slot N is IDD connector N.
+     MAX_SLOTS        = 4U,
+     // DISPLAY_LAYOUT slot value carrying the virtual desktop rectangle.
+     LAYOUT_DESKTOP   = 0xFFFFFFFFU,
+     // WINDOW_MOVESIZE kind for a move (edges are 1 top, 2 bottom, 4 left,
+     // 8 right, combined for corners)
+-    MOVESIZE_MOVE    = 0x10U
++    MOVESIZE_MOVE    = 0x10U,
++    // App window states, both ways: WINDOW_MOVESIZE (helper to IDD: the app
++    // on that monitor changed state) and WINDOW_STATE (IDD to helper: the
++    // client's window did; ACTIVATE = it got the keyboard focus)
++    WINDOW_MINIMIZE  = 0x20U,
++    WINDOW_MAXIMIZE  = 0x40U,
++    WINDOW_RESTORE   = 0x80U,
++    WINDOW_ACTIVATE  = 0x100U
+   };
+ 
+   union
+@@ -151,9 +159,11 @@ struct LGPipeMsg
+     }
+     displayLayout;
+ 
+-    // Helper to IDD: Windows started moving or resizing a window on an app
+-    // monitor (its title bar or an edge is dragged). kind is
+-    // MOVESIZE_MOVE or the edges as xdg_toplevel resize_edge bits.
++    // WINDOW_MOVESIZE, helper to IDD: Windows started moving or resizing a
++    // window on an app monitor (its title bar or an edge is dragged; kind is
++    // MOVESIZE_MOVE or the edges as xdg_toplevel resize_edge bits), or the
++    // app there changed state (WINDOW_MINIMIZE/MAXIMIZE/RESTORE).
++    // WINDOW_STATE, IDD to helper: the same struct, a WINDOW_* request.
+     struct
+     {
+       uint32_t slot;
+diff --git a/idd/LGIdd/display/CDeviceContext.cpp b/idd/LGIdd/display/CDeviceContext.cpp
+index 2e73d2c9..68ee0077 100644
+--- a/idd/LGIdd/display/CDeviceContext.cpp
++++ b/idd/LGIdd/display/CDeviceContext.cpp
+@@ -74,6 +74,14 @@ InteractionResult CDeviceContext::CSlotActions::OnSetResolution(
+   return m_owner->SetResolution(m_slot, width, height);
+ }
+ 
++InteractionResult CDeviceContext::CSlotActions::OnSetWindowState(
++  const SourceKey& source, uint32_t state)
++{
++  UNREFERENCED_PARAMETER(source);
++  g_pipe.SetWindowState(m_slot, state);
++  return InteractionResult::ACCEPTED;
++}
++
+ UINT CDeviceContext::GetSlotFromEdid(const void * edid, UINT size) const
+ {
+   // Bytes 12-15 of the base block hold the serial number, slot + 1.
+diff --git a/idd/LGIdd/display/CDeviceContext.h b/idd/LGIdd/display/CDeviceContext.h
+index c548d3db..9ef1c55d 100644
+--- a/idd/LGIdd/display/CDeviceContext.h
++++ b/idd/LGIdd/display/CDeviceContext.h
+@@ -69,6 +69,8 @@ private:
+       const SourceKey& source, int32_t x, int32_t y) override;
+     InteractionResult OnSetResolution(const SourceKey& source,
+       uint32_t width, uint32_t height) override;
++    InteractionResult OnSetWindowState(const SourceKey& source,
++      uint32_t state) override;
+     bool OnRecoveryAction(const RecoveryAction&) override { return false; }
+   };
+ 
+diff --git a/idd/LGIdd/ipc/CPipeServer.cpp b/idd/LGIdd/ipc/CPipeServer.cpp
+index 26cb6b9e..eb522277 100644
+--- a/idd/LGIdd/ipc/CPipeServer.cpp
++++ b/idd/LGIdd/ipc/CPipeServer.cpp
+@@ -732,6 +732,16 @@ void CPipeServer::SetDisplayMode(uint32_t slot,
+   WriteMsg(msg);
+ }
+ 
++void CPipeServer::SetWindowState(uint32_t slot, uint32_t state)
++{
++  LGPipeMsg msg = {};
++  msg.size                = sizeof(msg);
++  msg.type                = LGPipeMsg::WINDOW_STATE;
++  msg.windowMoveSize.slot = slot;
++  msg.windowMoveSize.kind = state;
++  WriteMsg(msg);
++}
++
+ void CPipeServer::SetGPUStatus(bool software)
+ {
+   LGPipeMsg msg = {};
+diff --git a/idd/LGIdd/ipc/CPipeServer.h b/idd/LGIdd/ipc/CPipeServer.h
+index 9d24c409..0b9179b2 100644
+--- a/idd/LGIdd/ipc/CPipeServer.h
++++ b/idd/LGIdd/ipc/CPipeServer.h
+@@ -146,6 +146,7 @@ class CPipeServer : private IPipeEndpointHandler,
+     void CloseClipboardAuthorityFile(WDFFILEOBJECT owner);
+ 
+     bool SetCursorPos(uint32_t slot, int32_t x, int32_t y);
++    void SetWindowState(uint32_t slot, uint32_t state);
+     void SetDisplayMode(uint32_t slot,
+       uint32_t width, uint32_t height, uint32_t refresh100uHz);
+     // Maps absolute pointer coordinates (0..32767) relative to a monitor
+diff --git a/idd/LGIdd/transport/CTransportManager.cpp b/idd/LGIdd/transport/CTransportManager.cpp
+index e212a263..e98b4a66 100644
+--- a/idd/LGIdd/transport/CTransportManager.cpp
++++ b/idd/LGIdd/transport/CTransportManager.cpp
+@@ -98,6 +98,14 @@ public:
+     return applied;
+   }
+ 
++  InteractionResult OnSetWindowState(const SourceKey& source,
++    uint32_t state) override
++  {
++    if (!m_interactions)
++      return InteractionResult::UNAVAILABLE;
++    return m_actions.OnSetWindowState(Stamp(source), state);
++  }
++
+   RecoveryAdmission OnRecoveryRequest(const SourceKey& source,
+     uint64_t session, uint32_t serial, bool active) override
+   {
+diff --git a/idd/LGIdd/transport/ITransport.h b/idd/LGIdd/transport/ITransport.h
+index b486db4a..d08f4403 100644
+--- a/idd/LGIdd/transport/ITransport.h
++++ b/idd/LGIdd/transport/ITransport.h
+@@ -99,6 +99,13 @@ public:
+     const SourceKey& source, int32_t x, int32_t y) = 0;
+   virtual InteractionResult OnSetResolution(
+     const SourceKey& source, uint32_t width, uint32_t height) = 0;
++  // The client's window changed state (LGPipeMsg::WINDOW_*).
++  virtual InteractionResult OnSetWindowState(
++    const SourceKey& source, uint32_t state)
++  {
++    (void)source; (void)state;
++    return InteractionResult::UNAVAILABLE;
++  }
+   virtual RecoveryAdmission OnRecoveryRequest(const SourceKey& source,
+     uint64_t session, uint32_t serial, bool active) = 0;
+ };
+@@ -115,6 +122,12 @@ public:
+     const SourceKey& source, int32_t x, int32_t y) = 0;
+   virtual InteractionResult OnSetResolution(
+     const SourceKey& source, uint32_t width, uint32_t height) = 0;
++  virtual InteractionResult OnSetWindowState(
++    const SourceKey& source, uint32_t state)
++  {
++    (void)source; (void)state;
++    return InteractionResult::UNAVAILABLE;
++  }
+   virtual bool OnRecoveryAction(const RecoveryAction& action) = 0;
+ };
+ 
+diff --git a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+index 30c1100c..02ea354e 100644
+--- a/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
++++ b/idd/LGIdd/transport/lgmp/CLGMPTransport.cpp
+@@ -28,6 +28,17 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++// Client to host: its window changed state (LGPipeMsg::WINDOW_*). ponytail:
++// defined here and in the client's LGMP transport rather than in the
++// LGProtocol submodule's KVMFR.h, to keep the patch out of the submodule.
++#define KVMFR_MESSAGE_WINDOWSTATE 0x100
++typedef struct KVMFRWindowState
++{
++  KVMFRMessage msg;
++  uint32_t     state;
++}
++KVMFRWindowState;
++
+ static bool TranslateFrameScheduleFlags(
+   uint32_t source, uint32_t& destination)
+ {
+@@ -197,6 +208,20 @@ ITransport::ProcessResult CLGMPTransport::Process(ITransportEvents& events)
+         break;
+       }
+ 
++      case KVMFR_MESSAGE_WINDOWSTATE:
++      {
++        if (size == sizeof(KVMFRWindowState))
++        {
++          SourceKey source;
++          source.client = sourceClientID;
++          events.OnSetWindowState(source,
++            reinterpret_cast<const KVMFRWindowState *>(msg)->state);
++        }
++        else
++          DEBUG_WARN("Ignoring invalid KVMFR window state");
++        break;
++      }
++
+       case KVMFR_MESSAGE_WINDOWSIZE:
+       {
+         if (size == sizeof(KVMFRWindowSize))
+diff --git a/idd/LGIddHelper/CPipeClient.cpp b/idd/LGIddHelper/CPipeClient.cpp
+index 457f7404..fd2b203c 100644
+--- a/idd/LGIddHelper/CPipeClient.cpp
++++ b/idd/LGIddHelper/CPipeClient.cpp
+@@ -27,6 +27,8 @@
+ #include "RefreshRate.h"
+ 
+ #include <setupapi.h>
++#include <dwmapi.h>
++#pragma comment(lib, "dwmapi.lib")
+ #include <stdio.h>
+ #include <tchar.h>
+ #include <string>
+@@ -1383,6 +1385,163 @@ void CPipeClient::ReapplyDisplayModes()
+     SetEvent(m_displayModeWake);
+ }
+ 
++void CPipeClient::SendWindowEvent(uint32_t slot, uint32_t kind)
++{
++  LGPipeMsg msg = {};
++  msg.size                = sizeof(msg);
++  msg.type                = LGPipeMsg::WINDOW_MOVESIZE;
++  msg.windowMoveSize.slot = slot;
++  msg.windowMoveSize.kind = kind;
++  WriteMsg(msg);
++}
++
++// The app's window on a monitor: the top (in z-order) visible, unowned,
++// uncloaked window centred on it that isn't a tool window.
++HWND CPipeClient::FindAppWindow(uint32_t slot)
++{
++  struct Search
++  {
++    RECT monitor;
++    HWND found;
++  }
++  search = {};
++  bool known = false;
++  {
++    CSRWSharedLock lock(m_layoutLock);
++    for (const LGLayoutMonitor& monitor : m_layout)
++      if (monitor.slot == slot)
++      {
++        search.monitor = monitor.rect;
++        known          = true;
++      }
++  }
++  if (!known)
++    return nullptr;
++
++  EnumWindows([](HWND hwnd, LPARAM param) -> BOOL
++  {
++    Search& search = *reinterpret_cast<Search *>(param);
++    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
++        GetWindow(hwnd, GW_OWNER) ||
++        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
++      return TRUE;
++
++    BOOL cloaked = FALSE;
++    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED,
++          &cloaked, sizeof(cloaked))) && cloaked)
++      return TRUE;
++
++    RECT rect;
++    if (!GetWindowRect(hwnd, &rect))
++      return TRUE;
++    const POINT centre = {
++      (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2 };
++    if (!PtInRect(&search.monitor, centre))
++      return TRUE;
++
++    search.found = hwnd;
++    return FALSE;
++  }, reinterpret_cast<LPARAM>(&search));
++  return search.found;
++}
++
++void CPipeClient::PollAppWindows()
++{
++  CSRWExclusiveLock lock(m_appWindowLock);
++  for (uint32_t slot = 1; slot < LGPipeMsg::MAX_SLOTS; ++slot)
++  {
++    HWND& hwnd = m_appWindow[slot];
++    // Keep following a minimized window (it is off every monitor);
++    // otherwise the window on top there.
++    HWND top = hwnd && IsWindow(hwnd) && IsIconic(hwnd) ? hwnd :
++      FindAppWindow(slot);
++    if (top != hwnd)
++    {
++      // A new window there: its state is where we start, not news.
++      hwnd = top;
++      m_appWindowState[slot] = hwnd && IsZoomed(hwnd) ?
++        LGPipeMsg::WINDOW_MAXIMIZE : LGPipeMsg::WINDOW_RESTORE;
++      continue;
++    }
++    if (!hwnd)
++      continue;
++
++    const uint32_t state =
++      IsIconic(hwnd) ? LGPipeMsg::WINDOW_MINIMIZE :
++      IsZoomed(hwnd) ? LGPipeMsg::WINDOW_MAXIMIZE :
++                       LGPipeMsg::WINDOW_RESTORE;
++    if (state == m_appWindowState[slot])
++      continue;
++
++    SendWindowEvent(slot, state);
++    DEBUG_TRACE("App window on monitor %u: state 0x%x", slot, state);
++    if (state == LGPipeMsg::WINDOW_MINIMIZE)
++    {
++      // The Linux window is what gets minimized: Windows shows the app again
++      // (maximized if it was), ready for when that window comes back.
++      ShowWindowAsync(hwnd, SW_RESTORE);
++      continue;  // the state it returns to is the one already recorded
++    }
++    m_appWindowState[slot] = state;
++  }
++}
++
++void CPipeClient::HandleWindowState(const LGPipeMsg& msg)
++{
++  const uint32_t slot = msg.windowMoveSize.slot;
++  if (slot == 0 || slot >= LGPipeMsg::MAX_SLOTS)
++    return;
++
++  CSRWExclusiveLock lock(m_appWindowLock);
++  HWND hwnd = m_appWindow[slot];
++  if (!hwnd || !IsWindow(hwnd))
++    hwnd = m_appWindow[slot] = FindAppWindow(slot);
++  if (!hwnd)
++    return;
++
++  SetActiveDesktop();
++  switch (msg.windowMoveSize.kind)
++  {
++    case LGPipeMsg::WINDOW_MAXIMIZE:
++      if (!IsZoomed(hwnd))
++      {
++        m_appWindowState[slot] = LGPipeMsg::WINDOW_MAXIMIZE;
++        ShowWindowAsync(hwnd, SW_MAXIMIZE);
++      }
++      break;
++
++    case LGPipeMsg::WINDOW_RESTORE:
++      if (IsZoomed(hwnd))
++      {
++        m_appWindowState[slot] = LGPipeMsg::WINDOW_RESTORE;
++        ShowWindowAsync(hwnd, SW_RESTORE);
++      }
++      break;
++
++    case LGPipeMsg::WINDOW_ACTIVATE:
++    {
++      // Keyboard input goes to Windows' foreground window: make it this
++      // monitor's app when its Linux window gets the focus.
++      if (GetForegroundWindow() == hwnd)
++        break;
++      if (!SetForegroundWindow(hwnd))
++      {
++        // The foreground lock: borrow the foreground thread's input state.
++        const DWORD foreground =
++          GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
++        const DWORD self = GetCurrentThreadId();
++        if (foreground && foreground != self &&
++            AttachThreadInput(self, foreground, TRUE))
++        {
++          SetForegroundWindow(hwnd);
++          AttachThreadInput(self, foreground, FALSE);
++        }
++      }
++      break;
++    }
++  }
++}
++
+ void CPipeClient::OnMoveSizeStart(HWND hwnd)
+ {
+   POINT pt;
+@@ -1528,6 +1687,10 @@ bool CPipeClient::OnPipeMessage(const void * message, size_t size)
+       HandleSetDisplayMode(msg);
+       return true;
+ 
++    case LGPipeMsg::WINDOW_STATE:
++      HandleWindowState(msg);
++      return true;
++
+     case LGPipeMsg::GPUSTATUS:
+       HandleGPUStatus(msg);
+       return true;
+diff --git a/idd/LGIddHelper/CPipeClient.h b/idd/LGIddHelper/CPipeClient.h
+index 23e9ea14..31934786 100644
+--- a/idd/LGIddHelper/CPipeClient.h
++++ b/idd/LGIddHelper/CPipeClient.h
+@@ -97,6 +97,15 @@ private:
+ 
+   void HandleSetCursorPos(const LGPipeMsg& msg);
+   void HandleSetDisplayMode(const LGPipeMsg& msg);
++  void HandleWindowState(const LGPipeMsg& msg);
++
++  // App monitors (slot > 0): the window shown on each and the state last
++  // reported for it (LGPipeMsg::WINDOW_*).
++  CSRWLock m_appWindowLock;
++  HWND     m_appWindow     [LGPipeMsg::MAX_SLOTS] = {};
++  uint32_t m_appWindowState[LGPipeMsg::MAX_SLOTS] = {};
++  HWND FindAppWindow(uint32_t slot);
++  void SendWindowEvent(uint32_t slot, uint32_t kind);
+   void HandleGPUStatus(const LGPipeMsg& msg);
+   void HandleResolutionRejected(const LGPipeMsg& msg);
+   void HandleSetRecovery(const LGPipeMsg& msg);
+@@ -138,6 +147,9 @@ public:
+   // EVENT_SYSTEM_MOVESIZESTART: on an app monitor (slot > 0) tell the IDD
+   // what the drag does, so the client hands it to the host's window manager.
+   void OnMoveSizeStart(HWND hwnd);
++  // Timer on the main thread: report app windows that were minimized,
++  // maximized or restored in Windows, so their clients do the same.
++  void PollAppWindows();
+ };
+ 
+ extern CPipeClient g_pipe;
+diff --git a/idd/LGIddHelper/main.cpp b/idd/LGIddHelper/main.cpp
+index c36a9acf..0151f37a 100644
+--- a/idd/LGIddHelper/main.cpp
++++ b/idd/LGIddHelper/main.cpp
+@@ -336,6 +336,11 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
+   if (!moveSizeHook)
+     DEBUG_WARN_HR(GetLastError(), "Failed to hook window moves");
+ 
++  // App windows minimized, maximized or restored in Windows (no event for
++  // maximize, so a poll); a thread timer, dispatched by this loop.
++  const UINT_PTR appWindowTimer = SetTimer(nullptr, 0, 250,
++    [](HWND, UINT, UINT_PTR, DWORD) { g_pipe.PollAppWindows(); });
++
+   MSG msg;
+   while (GetMessage(&msg, NULL, 0, 0) > 0)
+   {
+@@ -349,6 +354,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _
+ 
+   if (moveSizeHook)
+     UnhookWinEvent(moveSizeHook);
++  if (appWindowTimer)
++    KillTimer(nullptr, appWindowTimer);
+ 
+   if (!SetEvent(lifetimeThreadStop.Get()))
+     DEBUG_ERROR_HR(GetLastError(),
