@@ -31,8 +31,15 @@ waref=$(cat "$here/WINAPPS")
 for m in looking-glass freerdp; do
     [ -e "$shareframe/$m/.git" ] || git -C "$shareframe" submodule update --init --recursive "$m"
 done
-lgver=$(git -C "$shareframe/looking-glass" describe --tags --always)
-frdpver=$(git -C "$shareframe/freerdp" describe --tags --always)
+# Its release tag. A shallow clone without tags (GitHub's checkout) asks the remote which tag is at the pinned commit.
+subver() {
+    git -C "$1" describe --tags 2>/dev/null && return
+    git -C "$1" ls-remote --tags origin 2>/dev/null |
+        awk -v h="$(git -C "$1" rev-parse HEAD)" '$1 == h && !t { t = $2; sub("refs/tags/", "", t); sub(/\^\{\}$/, "", t) } END { if (t) print t; else exit 1 }' ||
+        git -C "$1" rev-parse --short HEAD
+}
+lgver=$(subver "$shareframe/looking-glass")
+frdpver=$(subver "$shareframe/freerdp")
 while [ $# -gt 0 ]; do
     case $1 in
         --vgpu) zip=${2:?--vgpu <release .zip>}; shift ;;
