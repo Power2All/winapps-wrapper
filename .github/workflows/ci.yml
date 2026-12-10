@@ -1,0 +1,179 @@
+# Tests on every push and pull request: the code (Rust, scripts, patches), then the AppImage itself on GitHub's Ubuntu
+# with an (empty) libvirt VM, and on five distributions. No Windows VM: what needs Windows is tested by hand.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust:
+    name: Rust (clippy, unit tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rust-${{ hashFiles('Cargo.lock') }}
+          restore-keys: rust-
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  scripts:
+    name: Scripts (shellcheck, PowerShell, Python, Windows tray helpers)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable -S warning -x \
+            shareframe/*.sh shareframe/lg-freerdp shareframe/tray/install.sh packaging/appimage/*.sh packaging/appimage/AppRun
+      - name: PowerShell scripts parse (Windows guest)
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem shareframe/guest/*.ps1) {
+            $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$e)
+            if ($e) { $bad++; $e | ForEach-Object { "::error file=$($f.Name),line=$($_.Extent.StartLineNumber)::$($_.Message)" } }
+            else { "$($f.Name): ok" }
+          }
+          exit $bad
+      - name: Python tray script compiles
+        run: python3 -c "import ast; ast.parse(open('shareframe/tray/winapps-tray').read())"
+      - name: Windows tray helpers build (MinGW, warnings are errors)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          make -C shareframe/tray/guest CFLAGS="-O2 -Wall -Wextra -Werror"
+
+  patches:
+    name: Patches apply to the pinned Looking Glass and FreeRDP
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: |
+          for m in looking-glass freerdp; do
+            d=$(mktemp -d)
+            tar -C "shareframe/$m" --exclude=.git -c . | tar -C "$d" -x
+            git -C "$d" init -q  # (so git apply follows the project's .gitattributes)
+            n=0
+            for p in "shareframe/patches/$m"/0*.patch; do
+              git -C "$d" apply "$PWD/$p" || { echo "::error file=$p::doesn't apply to shareframe/$m ($(git -C "shareframe/$m" describe --tags --always))"; exit 1; }
+              n=$((n + 1))
+            done
+            echo "$m $(git -C "shareframe/$m" describe --tags --always): all $n patches apply"
+          done
+
+  appimage:
+    name: AppImage (build, smoke test with a libvirt VM)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build cache key
+        id: key
+        run: echo "subs=$(git submodule status | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/winapps-wrapper-appimage
+          key: appimage-${{ hashFiles('Cargo.lock', 'packaging/appimage/Dockerfile', 'shareframe/patches/**') }}-${{ steps.key.outputs.subs }}
+          restore-keys: appimage-
+      - name: Build
+        env:
+          ENGINE: docker
+        run: packaging/appimage/build.sh --no-vgpu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/WinApps_Wrapper-x86_64.AppImage
+          retention-days: 14
+      - name: Packages for the smoke test, and libvirt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb imagemagick libgl1 libegl1 libgl1-mesa-dri \
+            libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 libfontconfig1 libpulse0 libasound2t64 libdbus-1-3 \
+            libglib2.0-0t64 libvirt-daemon-system libvirt-clients qemu-system-x86
+      - name: An empty VM for the VM page (no disk, no Windows)
+        run: |
+          sudo virsh -c qemu:///system define packaging/appimage/smoke-vm.xml
+          sudo virsh -c qemu:///system start smoke-vm
+          sudo chmod o+rw /run/libvirt/libvirt-sock  # (instead of the libvirt group, which needs a new login)
+      - name: Smoke test
+        env:
+          SMOKE_VM: smoke-vm
+        run: packaging/appimage/smoke-test.sh dist/WinApps_Wrapper-x86_64.AppImage screenshots/ubuntu-24.04
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-ubuntu-24.04
+          path: screenshots/
+          if-no-files-found: ignore
+
+  distros:
+    name: AppImage on ${{ matrix.name }}
+    needs: appimage
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04
+            image: ubuntu:22.04
+            install: >-
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends
+              xvfb git imagemagick libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
+              libfontconfig1 libpulse0 libasound2 libdbus-1-3 libglib2.0-0
+          - name: Debian 12
+            image: debian:12
+            install: >-
+              apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends
+              xvfb git imagemagick libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
+              libfontconfig1 libpulse0 libasound2 libdbus-1-3 libglib2.0-0
+          - name: Fedora
+            image: fedora:latest
+            install: >-
+              dnf install -y -q xorg-x11-server-Xvfb git ImageMagick mesa-dri-drivers mesa-libGL mesa-libEGL
+              libxkbcommon-x11 libXcursor libXrandr libXi fontconfig pulseaudio-libs alsa-lib dbus-libs glib2
+              util-linux shadow-utils findutils
+          - name: Arch Linux
+            image: archlinux:latest
+            install: >-
+              pacman -Syu --noconfirm --needed xorg-server-xvfb git imagemagick mesa libxkbcommon-x11 libxcursor
+              libxrandr libxi fontconfig libpulse alsa-lib dbus glib2
+          - name: openSUSE Tumbleweed (no fonts installed)
+            image: opensuse/tumbleweed
+            install: >-
+              zypper -n -q in --no-recommends xorg-x11-server-Xvfb git ImageMagick Mesa-dri Mesa-libGL1 Mesa-libEGL1
+              libxkbcommon-x11-0 libXcursor1 libXrandr2 libXi6 fontconfig libpulse0 libasound2 libdbus-1-3
+              libglib-2_0-0 shadow util-linux findutils tar gzip
+    steps:
+      - name: Packages
+        run: ${{ matrix.install }}
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging/appimage
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+      - name: Smoke test (as a normal user, the Looking Glass client refuses root)
+        run: |
+          useradd -m tester
+          chmod +x WinApps_Wrapper-x86_64.AppImage
+          mkdir -m 777 screenshots
+          runuser -u tester -- bash packaging/appimage/smoke-test.sh "$PWD/WinApps_Wrapper-x86_64.AppImage" "$PWD/screenshots"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots-${{ strategy.job-index }}
+          path: screenshots/
+          if-no-files-found: ignore

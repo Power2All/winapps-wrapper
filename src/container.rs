@@ -83,7 +83,7 @@ fn monitor_args(args: &[String]) -> Option<Vec<String>> {
                 Some(vec![if host.is_empty() { "127.0.0.1".into() } else { host.into() }, port.into()])
             }
         })
-        .last()
+        .next_back()
 }
 
 /// One QEMU monitor command, run with nc inside the container.

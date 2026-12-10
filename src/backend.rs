@@ -977,7 +977,7 @@ pub fn spawn_sampler(shared: Arc<Mutex<Shared>>, repaint: impl Fn() + Send + 'st
             let t0 = Instant::now();
             let conf = Conf::load();
             let uri = conf.uri();
-            let slow = tick % 5 == 0;
+            let slow = tick.is_multiple_of(5);
             let old = shared.lock().unwrap().vms.clone();
             let take_old = |name: &str| {
                 let mut v = old.iter().find(|v| v.name == name).cloned().unwrap_or_default();
@@ -1022,12 +1022,11 @@ pub fn spawn_sampler(shared: Arc<Mutex<Shared>>, repaint: impl Fn() + Send + 'st
                         typeperf.remove(&vm.name);
                     }
                     Some((now, root)) => {
-                        if vm.kind == Kind::Libvirt {
-                            if let Some(vals) = guest_gpu(&uri, &vm.name, &mut typeperf) {
+                        if vm.kind == Kind::Libvirt
+                            && let Some(vals) = guest_gpu(&uri, &vm.name, &mut typeperf) {
                                 vals.into_iter().for_each(|v| vm.gpu.push(v));
                                 vm.gpu_guest = true;
                             }
-                        }
                         let t = Instant::now();
                         if let Some((pt, p)) = prev.get(&vm.name) {
                             let dt = t.duration_since(*pt).as_secs_f64().max(0.001);
@@ -1456,7 +1455,7 @@ pub fn lg_idd_package() -> Option<(PathBuf, String)> {
 /// An INF's DriverVer version ("DriverVer = 12/03/2026,14.3.35.563"); INFs are UTF-16 or 8-bit.
 fn inf_version(b: &[u8]) -> Option<String> {
     let text = match b {
-        [0xff, 0xfe, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        [0xff, 0xfe, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
         _ => String::from_utf8_lossy(b).into_owned(),
     };
     text.lines().find_map(|l| {

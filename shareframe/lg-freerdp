@@ -8,6 +8,7 @@ CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/winapps/winapps.conf"
 # shellcheck source=/dev/null
 source "$CONFIG"
 VM_NAME="${VM_NAME:-RDPWindows}"
+# shellcheck disable=SC2034  # used by lookingglass.sh
 APPDATA_PATH="$HOME/.local/share/winapps"  # as WinApps has it
 # shellcheck source=lookingglass.sh
 source "$(dirname "$(readlink -f "$0")")/lookingglass.sh"

@@ -4,7 +4,7 @@
 here=$(dirname "$(readlink -f "$0")")
 dst=${XDG_DATA_HOME:-$HOME/.local/share}/winapps-wrapper
 if ! cmp -s "$here/usr/share/winapps-wrapper/VERSION" "$dst/VERSION"; then
-    rm -rf "$dst/bin" "$dst/lib" "$dst/shareframe" "$dst/vgpu" "$dst/lg-idd" "$dst/winapps" "$dst/VERSION"
+    rm -rf "${dst:?}/bin" "${dst:?}/lib" "${dst:?}/shareframe" "${dst:?}/vgpu" "${dst:?}/lg-idd" "${dst:?}/winapps" "${dst:?}/VERSION"
     mkdir -p "$dst" && cp -R "$here/usr/share/winapps-wrapper/." "$dst/"
 fi
 exec "$here/usr/bin/winapps-gui" "$@"

@@ -46,9 +46,10 @@ find /cache/freerdp/lib* -maxdepth 2 -name '*.so.*' -exec cp -P {} "$share/lib/"
 
 echo "== libraries"
 # Taken from the host instead: glibc, the graphics stack (Mesa/NVIDIA), X11/Wayland, audio servers' client libraries
-# (their plugins live at distribution-specific paths), D-Bus/systemd, font config, OpenSSL and the base libraries
-# every desktop has. Bundling those breaks more than it fixes.
-skip='^(ld-linux|libc|libm|libdl|libpthread|librt|libresolv|libutil|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLdispatch|libOpenGL|libGLES|libdrm|libgbm|libvulkan|libwayland-|libX11|libxcb|libXau|libXdmcp|libasound|libpulse|libpipewire|libdbus|libsystemd|libudev|libfontconfig|libfreetype|libharfbuzz|libz|libexpat|libssl|libcrypto|libuuid|libselinux|libcap|libgcrypt|libgpg-error|liblzma|libzstd|liblz4|libbz2|libpcre|libffi|libglib|libgio|libgobject|libgmodule)[.-]'
+# (their plugins live at distribution-specific paths), D-Bus/systemd, font config and the base libraries every desktop
+# has. Bundling those breaks more than it fixes. OpenSSL is bundled: its soname changes (Arch went from libssl.so.3 to
+# .4), and FreeRDP checks the VM's self-signed certificate against its own store, not the system's CA certificates.
+skip='^(ld-linux|libc|libm|libdl|libpthread|librt|libresolv|libutil|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLdispatch|libOpenGL|libGLES|libdrm|libgbm|libvulkan|libwayland-|libX11|libxcb|libXau|libXdmcp|libasound|libpulse|libpipewire|libdbus|libsystemd|libudev|libfontconfig|libfreetype|libharfbuzz|libz|libexpat|libuuid|libselinux|libcap|libgcrypt|libgpg-error|liblzma|libzstd|liblz4|libbz2|libpcre|libffi|libglib|libgio|libgobject|libgmodule)[.-]'
 while :; do
     new=0
     for f in "$share"/bin/* "$share"/lib/*; do
@@ -117,7 +118,7 @@ for f in "$share"/lib/*; do
         echo "no license found for $base" >&2; exit 1
     fi
 done
-echo "$(ls "$lic/rust" | grep -vc LIST) crates with license files, $(wc -l < "$lic/rust/LIST.txt") listed, $(ls "$lic/libraries" | wc -l) libraries"
+echo "$(find "$lic/rust" -mindepth 1 -maxdepth 1 -type d | wc -l) crates with license files, $(wc -l < "$lic/rust/LIST.txt") listed, $(ls "$lic/libraries" | wc -l) libraries"
 
 echo "== AppImage"
 cp /pkg/AppRun "$app/AppRun"

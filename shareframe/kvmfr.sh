@@ -127,7 +127,7 @@ if [ "${1:-}" = --remove ]; then
     sudo rm -f /etc/modules-load.d/kvmfr.conf /etc/modprobe.d/kvmfr.conf /etc/udev/rules.d/99-kvmfr.rules
     acl del 0
     sudo systemctl try-restart libvirtd virtqemud
-    if v list --name | grep -qx "$vm" && [ "$count" -gt 0 ]; then
+    if grep -qx "$vm" <<< "$(v list --name)" && [ "$count" -gt 0 ]; then
         echo "The module stays loaded until the VM stops (it still uses it); then: sudo modprobe -r kvmfr"
     else
         sudo modprobe -r kvmfr 2>/dev/null || true
@@ -173,7 +173,7 @@ sudo systemctl try-restart libvirtd virtqemud
 
 echo "4/4 VM: IVSHMEM on /dev/kvmfr*"
 v define "$tmp/vm.xml" >/dev/null
-if v list --name | grep -qx "$vm"; then
+if grep -qx "$vm" <<< "$(v list --name)"; then
     echo "Done. The VM switches at its next start (shut it down and start it again)."
 else
     echo "Done."

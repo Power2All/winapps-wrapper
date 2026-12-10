@@ -1,0 +1,10 @@
+<!-- An empty VM for the smoke test's VM page (CI): no disk, no Windows; QEMU without KVM, so it runs anywhere. -->
+<domain type='qemu'>
+  <name>smoke-vm</name>
+  <memory unit='MiB'>128</memory>
+  <vcpu>1</vcpu>
+  <os><type arch='x86_64' machine='q35'>hvm</type></os>
+  <devices>
+    <graphics type='vnc' listen='127.0.0.1'/>
+  </devices>
+</domain>

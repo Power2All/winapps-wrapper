@@ -103,14 +103,33 @@ The workflow **AppImage release draft** (`.github/workflows/appimage.yml`, start
 AppImage on GitHub and attaches it to a draft release `v<version>`, the version in `Cargo.toml`. Running it again
 replaces the draft's AppImage. Publish the draft when it's ready; for the next release, raise the version in
 `Cargo.toml` first. The GitHub build has neither Windows driver (the ShareFrame vGPU and the Looking Glass display
-driver): RDP works without them.
+driver): RDP works without them. It only drafts an AppImage that passes the smoke test (below).
+
+### Tests
+
+The workflow **CI** (`.github/workflows/ci.yml`) runs on every push and pull request:
+
+| Job | Checks |
+|---|---|
+| Rust | `cargo clippy -D warnings` and the unit tests |
+| Scripts | shellcheck on every shell script, the Windows PowerShell scripts parse, the tray script compiles, the Windows tray helpers build with MinGW (`-Werror`) |
+| Patches | every patch applies to the pinned Looking Glass and FreeRDP |
+| AppImage | builds it, then runs the smoke test with an empty libvirt VM, so the VM page is tested too |
+| Distros | the smoke test on Ubuntu 22.04, Debian 12, Fedora, Arch Linux and openSUSE Tumbleweed (no fonts installed) |
+
+The smoke test (`packaging/appimage/smoke-test.sh <AppImage> [screenshot folder]`) runs locally as well. It checks
+the AppImage's contents: every library is found, xfreerdp and the Looking Glass client start, and the bundled
+WinApps works. Then it starts the GUI in its own Xvfb with its own HOME, so nothing appears on your screen and your
+settings aren't touched. The GUI must start for the first time and then show every page without exiting or
+panicking. CI keeps the screenshots as artifacts. Anything that needs Windows itself is not covered: RDP sessions,
+Looking Glass frames, the drivers.
 
 ## Repo layout
 
 | Path | What's there |
 |---|---|
 | `src/` | The app (Rust, [egui](https://github.com/emilk/egui)). |
-| `packaging/appimage/` | The AppImage build (container, build scripts, `AppRun`). |
+| `packaging/appimage/` | The AppImage build (container, build scripts, `AppRun`) and its smoke test. |
 | `shareframe/` | The WinApps add-on for Looking Glass and the ShareFrame vGPU: scripts, Windows guest scripts and the Looking Glass and FreeRDP patch sets. See [shareframe/README.md](shareframe/README.md). |
 | `shareframe/looking-glass/`, `shareframe/freerdp/` | [Looking Glass](https://github.com/gnif/LookingGlass) and [FreeRDP](https://github.com/FreeRDP/FreeRDP) as git submodules: upstream, unmodified, at the releases our patches are for. The build applies `shareframe/patches/looking-glass/` and `shareframe/patches/freerdp/` to copies. |
 | `assets/` | Icons and screenshots. |

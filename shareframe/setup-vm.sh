@@ -71,7 +71,7 @@ timeout 600 "$rdp" /d:"${RDP_DOMAIN:-}" /u:"$RDP_USER" /p:"$RDP_PASS" /v:"$ip":"
     &>"$guest/rdp.log" || true
 [ -e "$guest/provision.done" ] || { echo "provision.bat didn't finish (FreeRDP log: $guest/rdp.log)" >&2; exit 1; }
 # provision.bat shuts Windows down
-for _ in $(seq 60); do v domstate "$vm" | grep -q "shut off" && break; sleep 3; done
-v domstate "$vm" | grep -q "shut off" || { echo "the VM didn't shut down; shut it down and start it yourself" >&2; exit 1; }
+for _ in $(seq 60); do grep -q "shut off" <<< "$(v domstate "$vm")" && break; sleep 3; done
+grep -q "shut off" <<< "$(v domstate "$vm")" || { echo "the VM didn't shut down; shut it down and start it yourself" >&2; exit 1; }
 v start "$vm" >/dev/null
 echo "Done. Set FREERDP_COMMAND=\"$here/lg-freerdp\" in winapps.conf (or pick Looking Glass in the WinApps GUI), then e.g. 'winapps windows'."

@@ -533,11 +533,10 @@ impl Gui {
         } else {
             ui.horizontal(|ui| {
                 hint(ui, format!("WinApps uses “{wa}”: to open these apps, switch it to {sel}."));
-                if let Some(v) = vm {
-                    if ui.button("★ Use this VM for WinApps").clicked() {
+                if let Some(v) = vm
+                    && ui.button("★ Use this VM for WinApps").clicked() {
                         self.use_for_winapps(&v.name, v.kind);
                     }
-                }
             });
         }
         ui.add_space(10.0);
@@ -677,11 +676,10 @@ impl Gui {
                     let mut errs = Vec::new();
                     for (k, _, _) in &SETTINGS {
                         let v = self.settings[*k].trim();
-                        if self.conf.get(k).unwrap_or("") != v {
-                            if let Err(e) = conf_set(k, (!v.is_empty()).then_some(v)) {
+                        if self.conf.get(k).unwrap_or("") != v
+                            && let Err(e) = conf_set(k, (!v.is_empty()).then_some(v)) {
                                 errs.push(e);
                             }
-                        }
                     }
                     self.conf = Conf::load();
                     match errs.is_empty() {
@@ -788,11 +786,10 @@ impl Gui {
             Kind::Podman => has("podman") && has("podman-compose"),
             Kind::Libvirt => has("virsh"),
         };
-        if !self.wizard.picked && !installed(self.wizard.kind) {
-            if let Some(k) = [Kind::Docker, Kind::Podman, Kind::Libvirt].into_iter().find(|k| installed(*k)) {
+        if !self.wizard.picked && !installed(self.wizard.kind)
+            && let Some(k) = [Kind::Docker, Kind::Podman, Kind::Libvirt].into_iter().find(|k| installed(*k)) {
                 self.wizard.kind = k;
             }
-        }
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Engine");
@@ -917,11 +914,10 @@ impl Gui {
                 ui.label("");
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut w.iso_file).hint_text("/path/to/Win11.iso").desired_width(320.0));
-                    if has("kdialog") && ui.button("Browse…").clicked() {
-                        if let Ok(p) = run("kdialog", &["--getopenfilename", &home().to_string_lossy(), "*.iso"]) {
+                    if has("kdialog") && ui.button("Browse…").clicked()
+                        && let Ok(p) = run("kdialog", &["--getopenfilename", &home().to_string_lossy(), "*.iso"]) {
                             w.iso_file = p.trim().to_string();
                         }
-                    }
                 });
                 ui.end_row();
             }
@@ -1179,13 +1175,12 @@ impl Gui {
             });
         });
         close |= resp.should_close();
-        if go || later {
-            if let Some(Confirm::Restart { conf, .. }) = &self.confirm {
+        if (go || later)
+            && let Some(Confirm::Restart { conf, .. }) = &self.confirm {
                 for (k, v) in conf.clone() {
                     self.set_conf(k, v);
                 }
             }
-        }
         if go {
             match self.confirm.take() {
                 Some(Confirm::Restart { what, apply, restart, .. }) => self.bg(what, move || {
@@ -1460,6 +1455,31 @@ fn kwin_placement_rule() {
     run(&["dbus-send", "--session", "--dest=org.kde.KWin", "--type=method_call", "/KWin", "org.kde.KWin.reconfigure"]);
 }
 
+/// Whether any of these folders (searched to any depth) holds a font file fontconfig would load. eframe's system font
+/// fallback panics, and takes the GUI down, when fontconfig has no font at all (fontique unwraps its NoMatch).
+fn has_fonts(dirs: &[std::path::PathBuf]) -> bool {
+    fn walk(d: &std::path::Path) -> bool {
+        std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| {
+            let p = e.path();
+            let name = p.file_name().map_or(String::new(), |n| n.to_string_lossy().to_lowercase());
+            if p.is_dir() {
+                walk(&p)
+            } else {
+                [".ttf", ".otf", ".ttc", ".otc", ".pfb", ".pfa", ".woff", ".woff2", ".pcf", ".pcf.gz"].iter().any(|x| name.ends_with(x))
+            }
+        })
+    }
+    dirs.iter().any(|d| walk(d))
+}
+
+/// fontconfig's font folders: XDG_DATA_DIRS/fonts (on NixOS too), ~/.local/share/fonts, ~/.fonts.
+fn font_dirs() -> Vec<std::path::PathBuf> {
+    let data = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or("/usr/local/share:/usr/share".into());
+    let mut dirs: Vec<std::path::PathBuf> = data.split(':').filter(|d| !d.is_empty()).map(|d| std::path::Path::new(d).join("fonts")).collect();
+    dirs.extend([home().join(".local/share/fonts"), home().join(".fonts")]);
+    dirs
+}
+
 fn main() -> eframe::Result {
     install_desktop_entry();
     std::thread::spawn(kwin_placement_rule);
@@ -1470,6 +1490,8 @@ fn main() -> eframe::Result {
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/winapps-gui.png")).unwrap_or_default())
             .with_inner_size([1320.0, 900.0])
             .with_min_inner_size([980.0, 640.0]),
+        // glyphs egui's own fonts lack come from the system's, if it has any (see has_fonts)
+        system_font_fallback: has_fonts(&font_dirs()),
         ..Default::default()
     };
     eframe::run_native(
@@ -1539,4 +1561,17 @@ fn bytes_uses_iec_units() {
     assert_eq!(bytes(512.0), "512 B");
     assert_eq!(bytes(256.0 * 1024.0), "256.0 KiB");
     assert_eq!(bytes(8.0 * 1024.0 * 1024.0 * 1024.0), "8.0 GiB");
+}
+
+#[test]
+fn has_fonts_needs_a_font_file() {
+    let d = std::env::temp_dir().join(format!("winapps-gui-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("X11/encodings")).unwrap();
+    std::fs::write(d.join("X11/encodings/iso8859-1.enc.gz"), "").unwrap();
+    assert!(!has_fonts(std::slice::from_ref(&d)), "an encodings file isn't a font");
+    std::fs::create_dir_all(d.join("TTF")).unwrap();
+    std::fs::write(d.join("TTF/DejaVuSans.ttf"), "").unwrap();
+    assert!(has_fonts(std::slice::from_ref(&d)));
+    assert!(!has_fonts(&[d.join("missing")]));
+    std::fs::remove_dir_all(&d).unwrap();
 }
