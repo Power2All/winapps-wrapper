@@ -4,8 +4,9 @@
 #   packaging/appimage/build.sh [--vgpu <ShareFrame release .zip> | --no-vgpu] [--lg-idd <driver build folder>]
 #                               [--winapps <commit> | --no-winapps]
 #
-# The AppImage holds the GUI, the patched Looking Glass client and xfreerdp (patch sets and versions from
-# winapps-shareframe's patches/*/BASE), winapps-shareframe's scripts and the ShareFrame vGPU driver release (default:
+# The AppImage holds the GUI, the patched Looking Glass client (the submodule shareframe/looking-glass with
+# shareframe/patches/looking-glass) and xfreerdp (the release in patches/freerdp/BASE with patches/freerdp), the
+# add-on's scripts and the ShareFrame vGPU driver release (default:
 # the newest ZIP in ~/Coding/vGPU_Driver/tools/standalone-installer/dist) and the Looking Glass Windows driver
 # (default: the newest ~/shareframe-gpu-spike/lg-build/results-patched*/build), and WinApps, unmodified, at one commit
 # (default: the one in packaging/appimage/WINAPPS, the commit tested with the rest), as a git checkout without
@@ -25,6 +26,9 @@ zip=$(ls -t "$HOME"/Coding/vGPU_Driver/tools/standalone-installer/dist/*.zip 2>/
 # the Looking Glass Windows driver: the driver build tree's newest results-patched*/build (by date)
 idd=$(ls -td "$HOME"/shareframe-gpu-spike/lg-build/results-patched*/build 2>/dev/null | head -1 || true)
 waref=$(cat "$here/WINAPPS")
+# Looking Glass: the submodule shareframe/looking-glass, fetched on first use (one that is there is used as it is)
+[ -e "$shareframe/looking-glass/.git" ] || git -C "$shareframe" submodule update --init --recursive looking-glass
+lgver=$(git -C "$shareframe/looking-glass" describe --tags --always)
 while [ $# -gt 0 ]; do
     case $1 in
         --vgpu) zip=${2:?--vgpu <release .zip>}; shift ;;
@@ -74,7 +78,7 @@ if [ "$waref" != none ]; then
 fi
 
 "$engine" build -q -t winapps-wrapper-appimage "$here" >/dev/null
-"$engine" run --rm --user "$(id -u):$(id -g)" \
+"$engine" run --rm --user "$(id -u):$(id -g)" -e LGVER="$lgver" \
     -v "$wrapper:/src/wrapper:ro" -v "$shareframe:/src/shareframe:ro" -v "$here:/pkg:ro" \
     -v "$cache/vgpu:/vgpu:ro" -v "$cache/lg-idd:/lg-idd:ro" -v "$cache/winapps:/winapps:ro" -v "$cache:/cache" -v "$out:/out" \
     winapps-wrapper-appimage bash /pkg/inside.sh

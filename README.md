@@ -73,6 +73,9 @@ its files are in `~/.local/share/winapps-wrapper/`.
 
 ### Build the AppImage
 
+Clone with the Looking Glass submodule (`git clone --recurse-submodules …`; in an existing clone: `git submodule
+update --init --recursive`). The build fetches it itself if it's missing.
+
 Needs Podman or Docker. The build runs in an Ubuntu 22.04 container, so the AppImage runs on older distros too.
 
 ```sh
@@ -109,7 +112,8 @@ driver): RDP works without them.
 | `src/` | The app (Rust, [egui](https://github.com/emilk/egui)). |
 | `packaging/appimage/` | The AppImage build (container, build scripts, `AppRun`). |
 | `shareframe/` | The WinApps add-on for Looking Glass and the ShareFrame vGPU: scripts, Windows guest scripts and the Looking Glass and FreeRDP patch sets. See [shareframe/README.md](shareframe/README.md). |
-| `assets/` | Icons. |
+| `shareframe/looking-glass/` | [Looking Glass](https://github.com/gnif/LookingGlass) as a git submodule: upstream, unmodified, at the release our patches are for. The build applies `shareframe/patches/looking-glass/` to a copy. |
+| `assets/` | Icons and screenshots. |
 
 ## License
 

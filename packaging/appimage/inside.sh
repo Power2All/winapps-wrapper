@@ -17,18 +17,23 @@ RUSTFLAGS="-C link-arg=-Wl,--wrap=hypot -C link-arg=-Wl,--wrap=hypotf" \
 cp "$CARGO_TARGET_DIR/release/winapps-gui" "$app/usr/bin/"
 
 echo "== Looking Glass client"
-lgver=$(cat /src/shareframe/patches/looking-glass/BASE)
-lg=/cache/LookingGlass-$lgver
-[ -d "$lg" ] || git clone -q --depth 1 --branch "$lgver" --recurse-submodules --shallow-submodules \
-    https://github.com/gnif/LookingGlass.git "$lg"
-git -C "$lg" checkout -q -- . && git -C "$lg" clean -fdq
+# the submodule shareframe/looking-glass (LGVER: its tag, from build.sh), copied without .git and patched. The copy is
+# a git repository only while patching, so "git apply" follows its .gitattributes (the Windows project files are
+# CRLF); without .git Looking Glass' CMake skips its submodule checks and takes its version from VERSION ("+": patched).
+lgver=$LGVER
+lg=/cache/looking-glass-src
+rm -rf "$lg" && mkdir -p "$lg"
+tar -C /src/shareframe/looking-glass --exclude=.git -c . | tar -C "$lg" -x
+git -C "$lg" init -q
 for p in /src/shareframe/patches/looking-glass/0*.patch; do git -C "$lg" apply "$p"; done
+rm -rf "$lg/.git"
+echo "$lgver+" > "$lg/VERSION"
 # not -march=native (the builder's CPU), no libbfd backtraces (its soname changes with every binutils), audio through
 # PulseAudio (22.04's PipeWire headers are too old for the client; PipeWire desktops serve it via pipewire-pulse)
-cmake -S "$lg/client" -B /cache/lg-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPTIMIZE_FOR_NATIVE=OFF \
+cmake -S "$lg/client" -B /cache/looking-glass-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPTIMIZE_FOR_NATIVE=OFF \
     -DENABLE_BACKTRACE=OFF -DENABLE_LIBDECOR=ON -DENABLE_PIPEWIRE=OFF -DENABLE_PULSEAUDIO=ON >/dev/null
-cmake --build /cache/lg-build
-cp /cache/lg-build/looking-glass-client "$share/bin/"
+cmake --build /cache/looking-glass-build
+cp /cache/looking-glass-build/looking-glass-client "$share/bin/"
 cp -R "$lg/module" "$share/shareframe/module"
 
 echo "== xfreerdp"

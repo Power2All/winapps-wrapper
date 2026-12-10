@@ -1,0 +1,3 @@
+[submodule "shareframe/looking-glass"]
+	path = shareframe/looking-glass
+	url = https://github.com/gnif/LookingGlass.git

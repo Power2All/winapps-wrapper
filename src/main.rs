@@ -164,7 +164,7 @@ pub fn host_cores() -> u32 {
 }
 
 pub fn bytes(b: f64) -> String {
-    let units = ["B", "KB", "MB", "GB", "TB"];
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"]; // (powers of 1024: IEC units)
     let mut v = b;
     let mut i = 0;
     while v >= 1024.0 && i < units.len() - 1 {
@@ -827,13 +827,13 @@ impl Gui {
                 });
                 ui.end_row();
                 ui.label("Memory");
-                ui.add(egui::Slider::new(&mut w.ram_gb, 2..=host_ram_gb().max(4)).suffix(" GB"));
+                ui.add(egui::Slider::new(&mut w.ram_gb, 2..=host_ram_gb().max(4)).suffix(" GiB"));
                 ui.end_row();
                 ui.label("CPU cores");
                 ui.add(egui::Slider::new(&mut w.cores, 1..=host_cores()));
                 ui.end_row();
                 ui.label("Disk");
-                ui.add(egui::Slider::new(&mut w.disk_gb, 32..=1024).suffix(" GB").logarithmic(true));
+                ui.add(egui::Slider::new(&mut w.disk_gb, 32..=1024).suffix(" GiB").logarithmic(true));
                 ui.end_row();
                 ui.label("Windows user");
                 ui.add(egui::TextEdit::singleline(&mut w.user).desired_width(260.0));
@@ -926,13 +926,13 @@ impl Gui {
                 ui.end_row();
             }
             ui.label("Memory");
-            ui.add(egui::Slider::new(&mut w.ram_gb, 4..=host_ram_gb().max(4)).suffix(" GB"));
+            ui.add(egui::Slider::new(&mut w.ram_gb, 4..=host_ram_gb().max(4)).suffix(" GiB"));
             ui.end_row();
             ui.label("CPU cores");
             ui.add(egui::Slider::new(&mut w.cores, 1..=host_cores()));
             ui.end_row();
             ui.label("Disk");
-            ui.add(egui::Slider::new(&mut w.disk_gb, 64..=1024).suffix(" GB").logarithmic(true));
+            ui.add(egui::Slider::new(&mut w.disk_gb, 64..=1024).suffix(" GiB").logarithmic(true));
             ui.end_row();
             ui.label("Windows user");
             ui.add(egui::TextEdit::singleline(&mut w.user).desired_width(260.0));
@@ -1532,4 +1532,11 @@ fn main() -> eframe::Result {
             }))
         }),
     )
+}
+
+#[test]
+fn bytes_uses_iec_units() {
+    assert_eq!(bytes(512.0), "512 B");
+    assert_eq!(bytes(256.0 * 1024.0), "256.0 KiB");
+    assert_eq!(bytes(8.0 * 1024.0 * 1024.0 * 1024.0), "8.0 GiB");
 }

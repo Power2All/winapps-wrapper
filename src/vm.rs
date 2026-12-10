@@ -172,7 +172,7 @@ impl Gui {
             let host = vm.gpu_info.as_ref().map(|g| {
                 let name = g.name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ");
                 match g.vm_util {
-                    Some(_) => format!("{name} · VM {:.0} MB VRAM · host {:.0}%", g.vm_vram_mb, g.host_util),
+                    Some(_) => format!("{name} · VM {:.0} MiB VRAM · host {:.0}%", g.vm_vram_mb, g.host_util),
                     None => format!("{name} · host {:.0}%", g.host_util),
                 }
             });
@@ -183,7 +183,7 @@ impl Gui {
                     (true, Some(_)) => {
                         let g = vm.gpu_info.as_ref().unwrap();
                         let name = g.name.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ");
-                        format!("in Windows · {name} · VM {:.0} MB VRAM on host · host {:.0}%", g.vm_vram_mb, g.host_util)
+                        format!("in Windows · {name} · VM {:.0} MiB VRAM on host · host {:.0}%", g.vm_vram_mb, g.host_util)
                     }
                     (true, None) => "in Windows".into(),
                     (false, Some(h)) if vm.gpu_info.as_ref().is_some_and(|g| g.vm_util.is_some()) => h,
@@ -596,11 +596,11 @@ impl Gui {
                 ui.add_enabled(off, egui::Slider::new(&mut e.cores, 1..=host_cores())).on_disabled_hover_text(LOCKED);
                 ui.end_row();
                 ui.label("Memory");
-                ui.add_enabled(off, egui::Slider::new(&mut e.ram, 1..=host_ram_gb().max(2)).suffix(" GB")).on_disabled_hover_text(LOCKED);
+                ui.add_enabled(off, egui::Slider::new(&mut e.ram, 1..=host_ram_gb().max(2)).suffix(" GiB")).on_disabled_hover_text(LOCKED);
                 ui.end_row();
                 if container {
                     ui.label("Disk");
-                    ui.add_enabled(off, egui::Slider::new(&mut e.disk, disk0.max(16)..=2048).suffix(" GB").logarithmic(true))
+                    ui.add_enabled(off, egui::Slider::new(&mut e.disk, disk0.max(16)..=2048).suffix(" GiB").logarithmic(true))
                         .on_hover_text("Can only grow")
                         .on_disabled_hover_text(LOCKED);
                     ui.end_row();
@@ -615,7 +615,7 @@ impl Gui {
                                     *v = if auto { None } else { Some(host_vram.min(8192)) };
                                 }
                                 if let Some(mb) = v {
-                                    ui.add(egui::Slider::new(mb, 512..=host_vram.max(*mb)).step_by(256.0).suffix(" MB").logarithmic(true));
+                                    ui.add(egui::Slider::new(mb, 512..=host_vram.max(*mb)).step_by(256.0).suffix(" MiB").logarithmic(true));
                                 }
                             });
                         }
@@ -691,7 +691,7 @@ impl Gui {
                 }
                 if let Some(want) = new_vram {
                     let g = gpu_mem(&u, &nm, Some(want))?;
-                    done.push(format!("GPU memory {}", g.mb.map_or("auto".into(), |mb| format!("{mb} MB"))));
+                    done.push(format!("GPU memory {}", g.mb.map_or("auto".into(), |mb| format!("{mb} MiB"))));
                     store.lock().unwrap().insert(nm, Ok(g));
                 }
                 Ok(done.join(", "))
@@ -849,7 +849,7 @@ impl Gui {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("GPU memory (MB, optional):");
+                ui.label("GPU memory (MiB, optional):");
                 ui.add(egui::TextEdit::singleline(&mut self.saved.gpumem).desired_width(80.0).hint_text("auto"));
             });
             let busy = self.busy.lock().unwrap().clone();
