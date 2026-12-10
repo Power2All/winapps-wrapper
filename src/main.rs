@@ -1354,6 +1354,8 @@ impl eframe::App for Gui {
                     };
                     credit(ui, ("WinApps Wrapper", None), ("Power2All", "https://www.power2all.com"));
                     credit(ui, ("WinApps", Some("https://github.com/Fmstrat/winapps/")), ("Fmstrat", "https://github.com/Fmstrat"));
+                    credit(ui, ("FreeRDP", Some("https://github.com/FreeRDP/FreeRDP")), ("the FreeRDP team", "https://www.freerdp.com"));
+                    credit(ui, ("Looking Glass", Some("https://github.com/gnif/LookingGlass")), ("its authors", "https://looking-glass.io"));
                     // bottom-up: Podman, Docker, then libvirt on top
                     for (flavor, label, conn) in [
                         ("podman", "podman ", self.conf.get("CONTAINER_HOST").unwrap_or("local")),
