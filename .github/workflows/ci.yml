@@ -12,9 +12,9 @@ jobs:
     name: Rust (clippy, unit tests)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -29,7 +29,7 @@ jobs:
     name: Scripts (shellcheck, PowerShell, Python, Windows tray helpers)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: shellcheck
         run: |
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable -S warning -x \
@@ -56,7 +56,7 @@ jobs:
     name: Patches apply to the pinned Looking Glass and FreeRDP
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - run: |
@@ -76,13 +76,13 @@ jobs:
     name: AppImage (build, smoke test with a libvirt VM)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Build cache key
         id: key
         run: echo "subs=$(git submodule status | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/winapps-wrapper-appimage
           key: appimage-${{ hashFiles('Cargo.lock', 'packaging/appimage/Dockerfile', 'shareframe/patches/**') }}-${{ steps.key.outputs.subs }}
@@ -91,7 +91,7 @@ jobs:
         env:
           ENGINE: docker
         run: packaging/appimage/build.sh --no-vgpu
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: appimage
           path: dist/WinApps_Wrapper-x86_64.AppImage
@@ -111,7 +111,7 @@ jobs:
         env:
           SMOKE_VM: smoke-vm
         run: packaging/appimage/smoke-test.sh dist/WinApps_Wrapper-x86_64.AppImage screenshots/ubuntu-24.04
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: screenshots-ubuntu-24.04
@@ -131,13 +131,13 @@ jobs:
             image: ubuntu:22.04
             install: >-
               apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends
-              xvfb git imagemagick libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
+              ca-certificates xvfb git imagemagick libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
               libfontconfig1 libpulse0 libasound2 libdbus-1-3 libglib2.0-0
           - name: Debian 12
             image: debian:12
             install: >-
               apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends
-              xvfb git imagemagick libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
+              ca-certificates xvfb git imagemagick libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6
               libfontconfig1 libpulse0 libasound2 libdbus-1-3 libglib2.0-0
           - name: Fedora
             image: fedora:latest
@@ -159,10 +159,10 @@ jobs:
     steps:
       - name: Packages
         run: ${{ matrix.install }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: packaging/appimage
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: appimage
       - name: Smoke test (as a normal user, the Looking Glass client refuses root)
@@ -171,7 +171,7 @@ jobs:
           chmod +x WinApps_Wrapper-x86_64.AppImage
           mkdir -m 777 screenshots
           runuser -u tester -- bash packaging/appimage/smoke-test.sh "$PWD/WinApps_Wrapper-x86_64.AppImage" "$PWD/screenshots"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: screenshots-${{ strategy.job-index }}
