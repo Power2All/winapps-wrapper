@@ -6,11 +6,14 @@ WinApps' own `FREERDP_COMMAND` setting (see below), so `winapps-setup` and updat
 
 Looking Glass is patched: `patches/looking-glass/` (client and Windows IDD driver) against the submodule
 `looking-glass/`, upstream [gnif/LookingGlass](https://github.com/gnif/LookingGlass) unmodified, pinned to the
-release the patches are made for (now B8-rc1). FreeRDP likewise: `patches/freerdp/` against FreeRDP 3.34.1
-(`patches/freerdp/BASE`). `./check-upstream.sh looking-glass|freerdp <version>` replays the patches onto a newer
-release and reports per patch whether it carries over, is already upstream, or conflicts.
+release the patches are made for (now B8-rc1). FreeRDP likewise: `patches/freerdp/` against the submodule
+`freerdp/`, upstream [FreeRDP/FreeRDP](https://github.com/FreeRDP/FreeRDP), pinned to 3.34.1.
+`./check-upstream.sh looking-glass|freerdp <version>` replays the patches onto a newer release and reports per patch
+whether it carries over, is already upstream, or conflicts.
 
-### Working on the Looking Glass patches
+### Working on the patches
+
+The same for both; Looking Glass shown (FreeRDP: `freerdp/` and `patches/freerdp/`, build with `./build-freerdp.sh`).
 
 ```sh
 git submodule update --init --recursive shareframe/looking-glass   # once, after cloning
@@ -21,10 +24,11 @@ for p in ../patches/looking-glass/0*.patch; do git apply --index "$p" && git com
 # each commit back as a patch: git diff <commit>~ <commit> > ../patches/looking-glass/00NN-name.patch
 ```
 
-To move to a newer Looking Glass: `./check-upstream.sh looking-glass <tag>` first, then check the new tag out in
-`looking-glass/` (`git -C shareframe/looking-glass checkout <tag> && git -C shareframe/looking-glass submodule update
---init --recursive`) and commit the submodule. The AppImage build applies the patches to a copy of the submodule as it
-is checked out, so switch back to the pinned commit (`git submodule update`) before building.
+To move to a newer release: `./check-upstream.sh looking-glass <tag>` first, then check the new tag out in the
+submodule (`git -C shareframe/looking-glass checkout <tag> && git -C shareframe/looking-glass submodule update
+--init --recursive`) and commit the submodule. The builds (the AppImage's and `./build-freerdp.sh`) apply the patches
+to a copy of the submodule as it is checked out, so switch back to the pinned commit (`git submodule update`) before
+building.
 
 The WinApps Wrapper AppImage (`~/Coding/winapps-wrapper/packaging/appimage/build.sh`) carries all of this: the
 patched client and xfreerdp built from these patch sets, the scripts, the kvmfr module source and the vGPU driver
@@ -236,7 +240,7 @@ dragging via `/tune:FreeRDP_RemoteAppFeatureFlags`, and turning off resize margi
 Looking Glass client does: a 5 px band inside each edge shows a resize cursor and hands a press to the window
 manager, which resizes the window while Windows follows live.
 
-`./build-freerdp.sh` builds it into `~/.local/opt/freerdp-shareframe`. The WinApps GUI then points WinApps'
+`./build-freerdp.sh` builds it (the submodule `freerdp/` plus `patches/freerdp/`) into `~/.local/opt/freerdp-shareframe`. The WinApps GUI then points WinApps'
 `FREERDP_COMMAND` at it in RDP mode (and at `lg-freerdp` in Looking Glass mode), so WinApps stays unpatched.
 
 ## Tray icons (Looking Glass and RDP)

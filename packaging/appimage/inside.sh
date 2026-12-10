@@ -82,7 +82,7 @@ waver=$(cat /winapps/.git/winapps-upstream 2>/dev/null || true)
 iddver=$(iconv -f UTF-16LE -t UTF-8 "$share/lg-idd/LGIdd.inf" 2>/dev/null | sed -n 's/^DriverVer *= *[^,]*,\([0-9.]*\).*/\1/p' || true)  # (none: no driver build found)
 
 vgpuver=$(ls "$share/vgpu" 2>/dev/null | sed -n 's/^shareframe-virtual-display-driver-\(.*\)-setup\.exe$/\1/p' || true)  # (none: built with --no-vgpu)
-frdpver=$(cat /src/shareframe/patches/freerdp/BASE)
+frdpver=$FREERDP_VERSION
 guiver=$(sed -n 's/^version = "\(.*\)"/\1/p' /src/wrapper/Cargo.toml | head -1)
 echo "$guiver $(date -u +%Y%m%d%H%M%S) looking-glass=$lgver freerdp=$frdpver vgpu=${vgpuver:-none} lg-idd=${iddver:-none} winapps=${waver:-none}" > "$share/VERSION"
 
@@ -93,7 +93,7 @@ lic=$share/licenses
 mkdir -p "$lic/rust" "$lic/libraries"
 cp /src/wrapper/LICENSE "$lic/winapps-wrapper.txt"
 cp "$lg/LICENSE" "$lic/looking-glass.txt"
-cp "/cache/winapps-shareframe/freerdp-$frdpver/LICENSE" "$lic/freerdp.txt"
+cp /cache/winapps-shareframe/freerdp-src/LICENSE "$lic/freerdp.txt"
 reg=$(echo "$CARGO_HOME"/registry/src/*/)
 cargo tree --locked --manifest-path /src/wrapper/Cargo.toml -e normal --prefix none --format '{p}|{l}' |
     sed 's/ (.*)//; s/ v/-/' | sort -u | while IFS='|' read -r crate spdx; do

@@ -1,3 +1,6 @@
 [submodule "shareframe/looking-glass"]
 	path = shareframe/looking-glass
 	url = https://github.com/gnif/LookingGlass.git
+[submodule "shareframe/freerdp"]
+	path = shareframe/freerdp
+	url = https://github.com/FreeRDP/FreeRDP.git

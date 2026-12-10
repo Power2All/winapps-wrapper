@@ -73,7 +73,7 @@ its files are in `~/.local/share/winapps-wrapper/`.
 
 ### Build the AppImage
 
-Clone with the Looking Glass submodule (`git clone --recurse-submodules …`; in an existing clone: `git submodule
+Clone with the Looking Glass and FreeRDP submodules (`git clone --recurse-submodules …`; in an existing clone: `git submodule
 update --init --recursive`). The build fetches it itself if it's missing.
 
 Needs Podman or Docker. The build runs in an Ubuntu 22.04 container, so the AppImage runs on older distros too.
@@ -112,7 +112,7 @@ driver): RDP works without them.
 | `src/` | The app (Rust, [egui](https://github.com/emilk/egui)). |
 | `packaging/appimage/` | The AppImage build (container, build scripts, `AppRun`). |
 | `shareframe/` | The WinApps add-on for Looking Glass and the ShareFrame vGPU: scripts, Windows guest scripts and the Looking Glass and FreeRDP patch sets. See [shareframe/README.md](shareframe/README.md). |
-| `shareframe/looking-glass/` | [Looking Glass](https://github.com/gnif/LookingGlass) as a git submodule: upstream, unmodified, at the release our patches are for. The build applies `shareframe/patches/looking-glass/` to a copy. |
+| `shareframe/looking-glass/`, `shareframe/freerdp/` | [Looking Glass](https://github.com/gnif/LookingGlass) and [FreeRDP](https://github.com/FreeRDP/FreeRDP) as git submodules: upstream, unmodified, at the releases our patches are for. The build applies `shareframe/patches/looking-glass/` and `shareframe/patches/freerdp/` to copies. |
 | `assets/` | Icons and screenshots. |
 
 ## License
