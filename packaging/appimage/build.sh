@@ -8,21 +8,23 @@
 # winapps-shareframe's patches/*/BASE), winapps-shareframe's scripts and the ShareFrame vGPU driver release (default:
 # the newest ZIP in ~/Coding/vGPU_Driver/tools/standalone-installer/dist) and the Looking Glass Windows driver
 # (default: the newest ~/shareframe-gpu-spike/lg-build/results-patched*/build), and WinApps, unmodified, at one commit
-# (default: the commit WINAPPS_SRC has checked out, i.e. the one tested with the rest), as a git checkout without
+# (default: the one in packaging/appimage/WINAPPS, the commit tested with the rest), as a git checkout without
 # docs/ (screenshots) that "git pull" leaves as it is, offline: the GUI installs it with WinApps' own setup.sh.
 # SHAREFRAME: the winapps-shareframe add-on (default: shareframe/ in this repo). WINAPPS_SRC: a WinApps git checkout
 # (default: ~/Coding/winapps; else a clone of winapps-org/winapps in the cache). OUT: where the AppImage goes.
+# ENGINE: podman or docker (default: podman if installed).
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
 wrapper=$(readlink -f "$here/../..")
 shareframe=$(readlink -f "${SHAREFRAME:-$wrapper/shareframe}")
 out=${OUT:-$wrapper/dist}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/winapps-wrapper-appimage
-engine=$(command -v podman || command -v docker) || { echo "needs podman or docker" >&2; exit 1; }
+engine=${ENGINE:-$(command -v podman || command -v docker)} || { echo "needs podman or docker" >&2; exit 1; }
 
 zip=$(ls -t "$HOME"/Coding/vGPU_Driver/tools/standalone-installer/dist/*.zip 2>/dev/null | head -1 || true)  # newest by date: the build stamp in the name does not rise
 # the Looking Glass Windows driver: the driver build tree's newest results-patched*/build (by date)
 idd=$(ls -td "$HOME"/shareframe-gpu-spike/lg-build/results-patched*/build 2>/dev/null | head -1 || true)
+waref=$(cat "$here/WINAPPS")
 while [ $# -gt 0 ]; do
     case $1 in
         --vgpu) zip=${2:?--vgpu <release .zip>}; shift ;;
@@ -52,14 +54,14 @@ if [ -n "$idd" ]; then
 fi
 
 rm -rf "$cache/winapps" && mkdir -p "$cache/winapps"
-if [ "${waref:-}" != none ]; then
+if [ "$waref" != none ]; then
     wasrc=${WINAPPS_SRC:-$HOME/Coding/winapps}
     if ! git -C "$wasrc" rev-parse -q --verify HEAD >/dev/null 2>&1; then
         wasrc=$cache/winapps-upstream
         [ -d "$wasrc/.git" ] || git clone -q https://github.com/winapps-org/winapps.git "$wasrc"
-        git -C "$wasrc" fetch -q origin && git -C "$wasrc" checkout -q --detach origin/main
+        git -C "$wasrc" fetch -q origin
     fi
-    rev=$(git -C "$wasrc" rev-parse --short "${waref:-HEAD}^{commit}")
+    rev=$(git -C "$wasrc" rev-parse --short "$waref^{commit}")
     echo "WinApps: $rev ($wasrc)"
     # (read only: git archive doesn't touch the checkout; of docs/ only the icon bin/winapps uses)
     git -C "$wasrc" archive "$rev" -- . ':!docs' docs/readme/winapps.svg | tar -x -C "$cache/winapps"

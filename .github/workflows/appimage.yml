@@ -1,0 +1,73 @@
+# Builds the AppImage and puts it in a draft release named after the version in Cargo.toml (v<version>).
+# Run it from the Actions tab ("Run workflow"). Running it again for the same version replaces the draft's AppImage;
+# once that release is published, bump the version in Cargo.toml first.
+# Built without the ShareFrame vGPU driver and the Looking Glass Windows driver (neither is public yet).
+name: AppImage release draft
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from Cargo.toml
+        id: version
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
+
+      - name: Stop if v${{ steps.version.outputs.version }} is already published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh release view "${{ steps.version.outputs.tag }}" --json isDraft -q .isDraft 2>/dev/null)" = false ]; then
+            echo "::error::Release ${{ steps.version.outputs.tag }} is already published: bump the version in Cargo.toml."
+            exit 1
+          fi
+
+      - name: Build the AppImage
+        env:
+          ENGINE: docker
+        run: packaging/appimage/build.sh --no-vgpu
+
+      - name: Release notes
+        run: |
+          app=WinApps_Wrapper-${{ steps.version.outputs.version }}-x86_64.AppImage
+          mv dist/WinApps_Wrapper-x86_64.AppImage "dist/$app"
+          (cd dist && sha256sum "$app" > "$app.sha256")
+          read -r _ stamp parts < dist/AppDir/usr/share/winapps-wrapper/VERSION
+          cat > dist/notes.md <<EOF
+          ## WinApps Wrapper ${{ steps.version.outputs.version }}
+
+          Download \`$app\`, make it executable (\`chmod +x $app\`) and start it. See the README for what it does.
+
+          Inside: $parts
+
+          - Built without the ShareFrame vGPU driver and the Looking Glass Windows driver. RDP works without them;
+            Looking Glass mode needs the Looking Glass Windows driver installed in the VM.
+          - The Windows drivers it installs are test-signed: Windows test signing must be on, which needs Secure Boot
+            off in the VM (the New VM page creates VMs that way).
+          - Source for the patched Looking Glass and FreeRDP: \`shareframe/patches/\` at this release's tag. License
+            texts: \`usr/share/winapps-wrapper/licenses/\` in the AppImage.
+          EOF
+          echo "APP=$app" >> "$GITHUB_ENV"
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file dist/notes.md --target "$GITHUB_SHA"
+            gh release upload "$TAG" "dist/$APP" "dist/$APP.sha256" --clobber
+          else
+            gh release create "$TAG" --draft --title "WinApps Wrapper $TAG" --target "$GITHUB_SHA" \
+              --notes-file dist/notes.md "dist/$APP" "dist/$APP.sha256"
+          fi

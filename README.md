@@ -9,6 +9,14 @@ the drivers in Windows up to date.
 WinApps itself stays unmodified. The wrapper only uses the settings WinApps already has (`~/.config/winapps/winapps.conf`
 and its `FREERDP_COMMAND` hook), so `winapps-setup` and WinApps updates keep working as usual.
 
+## Screenshots
+
+| Apps | Virtual machine |
+|---|---|
+| ![Apps: the Windows apps WinApps found, opened with one click](assets/screenshots/apps.png) | ![A VM: live CPU, memory, GPU, disk and network use, storage, viewer and resources](assets/screenshots/vm.png) |
+| **Settings** | **New Windows VM** |
+| ![Settings: winapps.conf with an explanation per field, WinApps install state](assets/screenshots/settings.png) | ![New Windows VM: engine, Windows version, memory, cores and disk](assets/screenshots/newvm.png) |
+
 ## What it does
 
 - **Checks this computer:** sees whether QEMU/KVM, libvirt, UEFI firmware, TPM, Docker or Podman are installed and
@@ -31,7 +39,7 @@ and its `FREERDP_COMMAND` hook), so `winapps-setup` and WinApps updates keep wor
 
 ## Run it
 
-1. Download `WinApps_Wrapper-x86_64.AppImage` from this repo's Releases page, or build it (see below).
+1. Download `WinApps_Wrapper-<version>-x86_64.AppImage` from this repo's Releases page, or build it (see below).
 2. Make it executable and start it:
    ```sh
    chmod +x WinApps_Wrapper-x86_64.AppImage
@@ -80,10 +88,19 @@ Options:
 |---|---|
 | `--vgpu <file.zip>` / `--no-vgpu` | The ShareFrame vGPU driver release to include, or none. |
 | `--lg-idd <folder>` | The Looking Glass Windows display driver build to include. |
-| `--winapps <commit>` / `--no-winapps` | The WinApps commit to include, or none. |
+| `--winapps <commit>` / `--no-winapps` | The WinApps commit to include (default: the one in `packaging/appimage/WINAPPS`), or none. |
 | `WINAPPS_SRC=<path>` | A WinApps git checkout to take it from (default: `~/Coding/winapps`, else a fresh clone in the cache). |
 | `SHAREFRAME=<path>` | Another copy of the add-on (default: `shareframe/`). |
 | `OUT=<path>` | Where the AppImage goes (default: `dist/`). |
+| `ENGINE=docker` | Build with Docker even if Podman is installed. |
+
+### Release
+
+The workflow **AppImage release draft** (`.github/workflows/appimage.yml`, started from the Actions tab) builds the
+AppImage on GitHub and attaches it to a draft release `v<version>`, the version in `Cargo.toml`. Running it again
+replaces the draft's AppImage. Publish the draft when it's ready; for the next release, raise the version in
+`Cargo.toml` first. The GitHub build has neither Windows driver (the ShareFrame vGPU and the Looking Glass display
+driver): RDP works without them.
 
 ## Repo layout
 

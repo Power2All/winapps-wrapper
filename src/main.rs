@@ -1308,7 +1308,7 @@ impl eframe::App for Gui {
                     ui.label(RichText::new("⊞").size(30.0).color(ACCENT));
                     ui.vertical(|ui| {
                         ui.label(RichText::new("WinApps").size(20.0).strong().color(Color32::WHITE));
-                        ui.label(RichText::new("control center").size(12.0).color(DIM));
+                        ui.label(RichText::new(concat!("control center · v", env!("CARGO_PKG_VERSION"))).size(12.0).color(DIM));
                     });
                 });
                 ui.add_space(18.0);
